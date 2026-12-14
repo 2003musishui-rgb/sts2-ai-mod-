@@ -357,8 +357,40 @@ index 1517125..ef88396 100644
 -            : AiLoc.T("chat.voice_off", "Voice off (click to enable)");
 -        button.Modulate = enabled ? Colors.White : new Color(1f, 1f, 1f, 0.45f);
      }
+diff --git a/AiTeammateCode/Patches/PlayerNamePatches.cs b/AiTeammateCode/Patches/PlayerNamePatches.cs
+index 0084ba8..75bf4bc 100644
+--- a/AiTeammateCode/Patches/PlayerNamePatches.cs
++++ b/AiTeammateCode/Patches/PlayerNamePatches.cs
+@@ -1,2 +1,5 @@
+ using HarmonyLib;
++using Godot;
++using MegaCrit.Sts2.Core.Nodes.Multiplayer;
++using MegaCrit.Sts2.addons.mega_text;
+ using MegaCrit.Sts2.Core.Platform;
+@@ -27 +30,21 @@ public static class AiPlayerNamePatch
+ }
++
++// 原版在左上角队友栏初始化时缓存名字，等界面完成绑定后再次核对。
++[HarmonyPatch(typeof(NMultiplayerPlayerState), "_Ready")]
++public static class AiTeamPanelPatch
++{
++    [HarmonyPostfix]
++    public static void Postfix(NMultiplayerPlayerState __instance)
++    {
++        Callable.From(() =>
++        {
++            if (!GodotObject.IsInstanceValid(__instance) || !__instance.IsInsideTree()
++                || !AiIdentity.IsAi(__instance.Player)) return;
++            var label = __instance.GetNodeOrNull<MegaLabel>("%NameplateLabel");
++            if (label == null) return;
++            var name = AiNames.DisplayName;
++            if (label.Text != name) label.SetTextAutoSize(name);
++            MainFile.Logger.Info("[Nickname] 已核对左上角 AI 队友名牌");
++        }).CallDeferred();
++    }
++}
 diff --git a/AiTeammateCode/Settings/AiSettings.cs b/AiTeammateCode/Settings/AiSettings.cs
-index bf73277..aa6353e 100644
+index bf73277..9d6e473 100644
 --- a/AiTeammateCode/Settings/AiSettings.cs
 +++ b/AiTeammateCode/Settings/AiSettings.cs
 @@ -4,12 +4,2 @@ namespace AiTeammate.AiTeammateCode.Settings;
@@ -374,17 +406,176 @@ index bf73277..aa6353e 100644
 -}
 -
  /// <summary>
-@@ -35,2 +25,4 @@ public sealed class AiSettings
+@@ -26,3 +16,157 @@ public sealed class AiSettings
+     /// </summary>
+-    public const int CurrentSchemaVersion = 2;
++    public const int CurrentSchemaVersion = 4;
++
++    // 保存身份和决策设置，密钥与接口地址始终由各自的后端管理。
++    public sealed class EngineProfile
++    {
++        public string? AiNickname { get; set; }
++        public string ActivePersonalityId { get; set; } = "";
++        public bool EnablePersonalityGrowth { get; set; }
++        public bool EnableLongTermMemory { get; set; }
++        public int MaxMemoriesPerPrompt { get; set; }
++        public int MemoryMergeThreshold { get; set; }
++        public bool EnableAIChat { get; set; }
++        public bool EnableSpeechBubble { get; set; }
++        public int ChatCooldownMs { get; set; }
++        public int MaxChatHistoryForPrompt { get; set; }
++        public string AiLobbyCharacterId { get; set; } = "";
++        public string SoloCharacterId { get; set; } = "";
++        public int SoloAscensionLevel { get; set; }
++
++        public void FillIdentity(AiSettings s, string backend)
++        {
++            ActivePersonalityId = s.ActivePersonalityId;
++            EnablePersonalityGrowth = s.EnablePersonalityGrowth;
++            EnableLongTermMemory = s.EnableLongTermMemory;
++            MaxMemoriesPerPrompt = s.MaxMemoriesPerPrompt;
++            MemoryMergeThreshold = s.MemoryMergeThreshold;
++            EnableAIChat = s.EnableAIChat;
++            EnableSpeechBubble = s.EnableSpeechBubble;
++            ChatCooldownMs = s.ChatCooldownMs;
++            MaxChatHistoryForPrompt = s.MaxChatHistoryForPrompt;
++            AiLobbyCharacterId = s.AiLobbyCharacterId;
++            SoloCharacterId = s.SoloCharacterId;
++            SoloAscensionLevel = s.SoloAscensionLevel;
++            AiNickname ??= backend == s.ActiveBackend ? s.AiNickname : backend;
++        }
++
++        public string Model { get; set; } = "";
++        public int CombatTokens { get; set; }
++        public int OtherTokens { get; set; }
++        public bool EnableModelThinking { get; set; }
++        public int DecisionTimeoutMs { get; set; }
++        public int NonCombatDecisionTimeoutMs { get; set; }
++        public int CombatTurnBudgetSeconds { get; set; }
++        public bool EndTurnHandGuard { get; set; }
++        public int ChatTimeoutMs { get; set; }
++        public int NonCombatRetryCount { get; set; }
++        public bool EnablePileDetail { get; set; }
++        public bool EnableReadTools { get; set; }
++        public bool EnableOutOfCombatReadTools { get; set; }
++        public bool EnableScreenshotTool { get; set; }
++
++        public static EngineProfile Capture(AiSettings s) => new()
++        {
++            AiNickname = s.AiNickname,
++            ActivePersonalityId = s.ActivePersonalityId,
++            EnablePersonalityGrowth = s.EnablePersonalityGrowth,
++            EnableLongTermMemory = s.EnableLongTermMemory,
++            MaxMemoriesPerPrompt = s.MaxMemoriesPerPrompt,
++            MemoryMergeThreshold = s.MemoryMergeThreshold,
++            EnableAIChat = s.EnableAIChat,
++            EnableSpeechBubble = s.EnableSpeechBubble,
++            ChatCooldownMs = s.ChatCooldownMs,
++            MaxChatHistoryForPrompt = s.MaxChatHistoryForPrompt,
++            AiLobbyCharacterId = s.AiLobbyCharacterId,
++            SoloCharacterId = s.SoloCharacterId,
++            SoloAscensionLevel = s.SoloAscensionLevel,
++            Model = s.ActiveBackend switch
++            {
++                "Gemini" => s.GeminiModel, "DeepSeek" => s.DeepSeekModel,
++                "OpenAI" => s.OpenAiModel, _ => s.OllamaModel
++            },
++            CombatTokens = s.GeminiCombatTokens,
++            OtherTokens = s.GeminiOtherTokens,
++            EnableModelThinking = s.EnableModelThinking,
++            DecisionTimeoutMs = s.DecisionTimeoutMs,
++            NonCombatDecisionTimeoutMs = s.NonCombatDecisionTimeoutMs,
++            CombatTurnBudgetSeconds = s.CombatTurnBudgetSeconds,
++            EndTurnHandGuard = s.EndTurnHandGuard,
++            ChatTimeoutMs = s.ChatTimeoutMs,
++            NonCombatRetryCount = s.NonCombatRetryCount,
++            EnablePileDetail = s.EnablePileDetail,
++            EnableReadTools = s.EnableReadTools,
++            EnableOutOfCombatReadTools = s.EnableOutOfCombatReadTools,
++            EnableScreenshotTool = s.EnableScreenshotTool,
++        };
++
++        public void Apply(AiSettings s, bool restoreModel)
++        {
++            s.AiNickname = AiNickname ?? s.ActiveBackend;
++            s.ActivePersonalityId = ActivePersonalityId;
++            s.EnablePersonalityGrowth = EnablePersonalityGrowth;
++            s.EnableLongTermMemory = EnableLongTermMemory;
++            s.MaxMemoriesPerPrompt = MaxMemoriesPerPrompt;
++            s.MemoryMergeThreshold = MemoryMergeThreshold;
++            s.EnableAIChat = EnableAIChat;
++            s.EnableSpeechBubble = EnableSpeechBubble;
++            s.ChatCooldownMs = ChatCooldownMs;
++            s.MaxChatHistoryForPrompt = MaxChatHistoryForPrompt;
++            s.AiLobbyCharacterId = AiLobbyCharacterId;
++            s.SoloCharacterId = SoloCharacterId;
++            s.SoloAscensionLevel = SoloAscensionLevel;
++            s.EnableModelThinking = EnableModelThinking;
++            s.DecisionTimeoutMs = DecisionTimeoutMs;
++            s.NonCombatDecisionTimeoutMs = NonCombatDecisionTimeoutMs;
++            s.CombatTurnBudgetSeconds = CombatTurnBudgetSeconds;
++            s.EndTurnHandGuard = EndTurnHandGuard;
++            s.ChatTimeoutMs = ChatTimeoutMs;
++            s.NonCombatRetryCount = NonCombatRetryCount;
++            s.EnablePileDetail = EnablePileDetail;
++            s.EnableReadTools = EnableReadTools;
++            s.EnableOutOfCombatReadTools = EnableOutOfCombatReadTools;
++            s.EnableScreenshotTool = EnableScreenshotTool;
++            if (!restoreModel) return;
++            switch (s.ActiveBackend)
++            {
++                case "Gemini":
++                    s.GeminiModel = Model;
++                    s.GeminiCombatTokens = CombatTokens;
++                    s.GeminiOtherTokens = OtherTokens;
++                    break;
++                case "DeepSeek": s.DeepSeekModel = Model; break;
++                case "OpenAI": s.OpenAiModel = Model; break;
++                case "Ollama": s.OllamaModel = Model; break;
++            }
++        }
++    }
++
++    public Dictionary<string, EngineProfile> LastUsed { get; set; } = new();
++    public Dictionary<string, EngineProfile> Snapshots { get; set; } = new();
++
++    public void SwitchProfile(string name)
++    {
++        if (name == ActiveBackend || name is not ("Gemini" or "DeepSeek" or "OpenAI" or "Ollama")) return;
++        LastUsed[ActiveBackend] = EngineProfile.Capture(this);
++        ActiveBackend = name;
++        if (LastUsed.TryGetValue(name, out var prior)) prior.Apply(this, false);
++        else
++        {
++            var defaults = new AiSettings();
++            var identity = EngineProfile.Capture(this);
++            identity.AiNickname = name;
++            identity.FillIdentity(defaults, name);
++            identity.Apply(this, false);
++            EnableModelThinking = false;
++        }
++    }
++
++    public void SaveProfile() => Snapshots[ActiveBackend] = EngineProfile.Capture(this);
++
++    public bool RestoreProfile()
++    {
++        if (!Snapshots.TryGetValue(ActiveBackend, out var saved)) return false;
++        saved.Apply(this, true);
++        return true;
++    }
+ 
+@@ -35,2 +179,4 @@ public sealed class AiSettings
      public string ActiveBackend { get; set; } = "DeepSeek";
 +    public int GeminiCombatTokens { get; set; } = 5120;
 +    public int GeminiOtherTokens { get; set; } = 2560;
  
-@@ -43,2 +35,4 @@ public sealed class AiSettings
+@@ -43,2 +189,4 @@ public sealed class AiSettings
      public string OpenAiModel { get; set; } = "gpt-4o";
 +    public string GeminiApiKey { get; set; } = "";
 +    public string GeminiModel { get; set; } = "gemini-3.8-flash";
      public string OpenAiBaseUrl { get; set; } = "https://api.openai.com/v1";
-@@ -96,47 +90,2 @@ public sealed class AiSettings
+@@ -96,47 +244,2 @@ public sealed class AiSettings
  
 -    // ---- Bilibili live danmaku ----
 -
@@ -432,7 +623,7 @@ index bf73277..aa6353e 100644
 -    public int DanmakuAiChatBatchSize { get; set; } = 6;
 -
      // ---- Identity ----
-@@ -165,82 +114,2 @@ public sealed class AiSettings
+@@ -165,82 +268,2 @@ public sealed class AiSettings
  
 -    // ---- Voice (MiniMax TTS) ----
 -
@@ -515,17 +706,19 @@ index bf73277..aa6353e 100644
 -    public int VoiceCacheMaxMegabytes { get; set; } = 30;
 -
      // ---- Solo climb ----
-@@ -333,2 +202,4 @@ public sealed class AiSettings
+@@ -333,2 +356,6 @@ public sealed class AiSettings
          ActiveBackend = defaults.ActiveBackend;
++        LastUsed = new();
++        Snapshots = new();
 +        GeminiCombatTokens = defaults.GeminiCombatTokens;
 +        GeminiOtherTokens = defaults.GeminiOtherTokens;
          DeepSeekApiKey = defaults.DeepSeekApiKey;
-@@ -338,2 +209,4 @@ public sealed class AiSettings
+@@ -338,2 +365,4 @@ public sealed class AiSettings
          OpenAiModel = defaults.OpenAiModel;
 +        GeminiApiKey = defaults.GeminiApiKey;
 +        GeminiModel = defaults.GeminiModel;
          OpenAiBaseUrl = defaults.OpenAiBaseUrl;
-@@ -353,17 +226,2 @@ public sealed class AiSettings
+@@ -353,17 +382,2 @@ public sealed class AiSettings
  
 -        EnableBilibiliDanmaku = defaults.EnableBilibiliDanmaku;
 -        BilibiliRoomId = defaults.BilibiliRoomId;
@@ -543,7 +736,7 @@ index bf73277..aa6353e 100644
 -        DanmakuAiChatCooldownMs = defaults.DanmakuAiChatCooldownMs;
 -        DanmakuAiChatBatchSize = defaults.DanmakuAiChatBatchSize;
  
-@@ -382,22 +240,2 @@ public sealed class AiSettings
+@@ -382,22 +396,2 @@ public sealed class AiSettings
  
 -        EnableVoice = defaults.EnableVoice;
 -        MiniMaxApiKey = defaults.MiniMaxApiKey;
@@ -567,7 +760,7 @@ index bf73277..aa6353e 100644
 -        VoiceCacheMaxMegabytes = defaults.VoiceCacheMaxMegabytes;
  
 diff --git a/AiTeammateCode/Settings/AiSettingsPage.cs b/AiTeammateCode/Settings/AiSettingsPage.cs
-index 1ed13a7..aad193e 100644
+index 1ed13a7..4692a5c 100644
 --- a/AiTeammateCode/Settings/AiSettingsPage.cs
 +++ b/AiTeammateCode/Settings/AiSettingsPage.cs
 @@ -12,4 +12,2 @@ using AiTeammate.AiTeammateCode.Solo;
@@ -580,14 +773,22 @@ index 1ed13a7..aad193e 100644
 -    private static readonly string[] BackendNames = ["DeepSeek", "OpenAI", "Ollama"];
 +    private static readonly string[] BackendNames = ["DeepSeek", "OpenAI", "Ollama", "Gemini"];
  
-@@ -39,6 +37,2 @@ public static class AiSettingsPage
+@@ -39,8 +37,9 @@ public static class AiSettingsPage
  
 -    private static ModSettingsValueBinding<AiSettings, DanmakuDirection> B(
 -        Func<AiSettings, DanmakuDirection> get, Action<AiSettings, DanmakuDirection> set) =>
 -        new(MainFile.ModId, AiSettingsStore.DataKey, SaveScope.Global, get, set);
 -
      private static readonly ModSettingsValueBinding<AiSettings, string> ActiveBackend =
-@@ -62,2 +56,7 @@ public static class AiSettingsPage
+-        B(s => s.ActiveBackend, (s, v) => s.ActiveBackend = v);
++        B(s => s.ActiveBackend, (s, v) =>
++        {
++            if (s.ActiveBackend == v) return;
++            s.SwitchProfile(v);
++            MainThread.Post(AiNames.NotifySettingsChanged);
++        });
+ 
+@@ -62,2 +61,7 @@ public static class AiSettingsPage
          B(s => s.OpenAiModel, (s, v) => s.OpenAiModel = v);
 +    private static readonly ModSettingsValueBinding<AiSettings, string> GeminiApiKey =
 +        B(_ => "",
@@ -595,7 +796,7 @@ index 1ed13a7..aad193e 100644
 +    private static readonly ModSettingsValueBinding<AiSettings, string> GeminiModel =
 +        B(s => s.GeminiModel, (s, v) => s.GeminiModel = v);
      private static readonly ModSettingsValueBinding<AiSettings, string> OpenAiBaseUrl =
-@@ -95,40 +94,2 @@ public static class AiSettingsPage
+@@ -95,40 +99,2 @@ public static class AiSettingsPage
  
 -    // ---- Bilibili live danmaku bindings ----
 -
@@ -636,7 +837,7 @@ index 1ed13a7..aad193e 100644
 -        B(s => s.DanmakuAiChatBatchSize, (s, v) => s.DanmakuAiChatBatchSize = v);
 -
      private static readonly ModSettingsValueBinding<AiSettings, string> ActivePersonality =
-@@ -164,52 +125,2 @@ public static class AiSettingsPage
+@@ -164,52 +130,2 @@ public static class AiSettingsPage
  
 -    // ---- Voice (MiniMax TTS) ----
 -
@@ -689,7 +890,7 @@ index 1ed13a7..aad193e 100644
 -        B(s => s.VoiceCacheMaxMegabytes, (s, v) => s.VoiceCacheMaxMegabytes = v);
 -
      private static readonly ModSettingsValueBinding<AiSettings, bool> EnableSoloClimb =
-@@ -233,8 +144,2 @@ public static class AiSettingsPage
+@@ -233,8 +149,2 @@ public static class AiSettingsPage
          B(s => s.AgentFallbackSeconds, (s, v) => s.AgentFallbackSeconds = v);
 -    private static readonly ModSettingsValueBinding<AiSettings, bool> AgentChatToDsh =
 -        B(s => s.AgentChatToDsh, (s, v) => s.AgentChatToDsh = v);
@@ -698,7 +899,7 @@ index 1ed13a7..aad193e 100644
 -    private static readonly ModSettingsValueBinding<AiSettings, bool> AgentChatFallback =
 -        B(s => s.AgentChatFallbackToBackend, (s, v) => s.AgentChatFallbackToBackend = v);
      private static readonly ModSettingsValueBinding<AiSettings, bool> AutoLaunchAgentSession =
-@@ -305,8 +210,2 @@ public static class AiSettingsPage
+@@ -305,8 +215,2 @@ public static class AiSettingsPage
              S("settings.section.chat.desc", "聊天面板、气泡、冷却与自动搭话。"));
 -        RegisterCategoryPage("voice", 50, ConfigureVoice,
 -            S("settings.section.voice", "AI Voice (MiniMax TTS)"),
@@ -707,7 +908,7 @@ index 1ed13a7..aad193e 100644
 -            S("settings.section.live", "Bilibili Live Danmaku"),
 -            S("settings.section.live.desc", "B站直播间弹幕接入与 AI 回复。"));
          RegisterCategoryPage("solo", 70, ConfigureSolo,
-@@ -343,8 +242,2 @@ public static class AiSettingsPage
+@@ -343,8 +247,2 @@ public static class AiSettingsPage
                      S("settings.section.chat.desc", "聊天面板、气泡、冷却与自动搭话。"))
 -                .AddSubpage("open_voice", S("settings.section.voice", "AI Voice (MiniMax TTS)"), "voice",
 -                    S("settings.category.open", "Open"),
@@ -716,7 +917,24 @@ index 1ed13a7..aad193e 100644
 -                    S("settings.category.open", "Open"),
 -                    S("settings.section.live.desc", "B站直播间弹幕接入与 AI 回复。"))
                  .AddSubpage("open_solo", S("settings.section.solo", "Solo Climb"), "solo",
-@@ -428,2 +321,20 @@ public static class AiSettingsPage
+@@ -386,6 +284,14 @@ public static class AiSettingsPage
+     private static void ConfigureEngine(ModSettingsSectionBuilder section) => section
+-                .AddChoice("active_backend", S("settings.backend.active", "Active backend"), ActiveBackend,
++                .AddChoice("active_backend", ModSettingsText.Literal("模型预设"), ActiveBackend,
+                     BackendNames.Select(name => new ModSettingsChoiceOption<string>(name, ModSettingsText.Literal(name))),
+-                    description: S("settings.backend.active.desc", "The LLM service used for decisions and chat."),
++                    description: ModSettingsText.Literal("分别记住模型、昵称、人格、记忆选项、聊天、角色偏好与决策参数。"),
+                     presentation: ModSettingsChoicePresentation.Dropdown)
++                .AddButton("save_profile", ModSettingsText.Literal("保存当前预设"),
++                    ModSettingsText.Literal("保存快照"), host => UpdateProfile(host, false),
++                    ModSettingsButtonTone.Normal, ModSettingsText.Literal("覆盖当前服务商的快照。快照不包含密钥和接口地址。"))
++                .AddButton("restore_profile", ModSettingsText.Dynamic(() =>
++                    AiSettingsStore.Current.Snapshots.TryGetValue(AiSettingsStore.Current.ActiveBackend, out var saved)
++                        ? "已保存：" + saved.Model : "暂无快照"),
++                    ModSettingsText.Literal("恢复快照"), host => UpdateProfile(host, true),
++                    ModSettingsButtonTone.Normal, ModSettingsText.Literal("恢复模型、身份、角色偏好及决策设置。密钥与接口地址保持不变。"))
+                 .AddString("deepseek_api_key", S("settings.backend.deepseek_key", "DeepSeek API Key"), DeepSeekApiKey,
+@@ -428,2 +334,20 @@ public static class AiSettingsPage
                      .WithEntryVisibleWhen("openai_api_key_clear", () => IsBackend("OpenAI"))
 +                .AddString("gemini_api_key", ModSettingsText.Literal("Gemini API 密钥"), GeminiApiKey,
 +                    placeholder: ApiKeyPlaceholder(s => s.GeminiApiKey),
@@ -737,7 +955,7 @@ index 1ed13a7..aad193e 100644
 +                    ModSettingsText.Literal("删除本机保存的 Gemini 密钥。"))
 +                    .WithEntryVisibleWhen("gemini_api_key_clear", () => IsBackend("Gemini"))
                  .AddDynamicChoice("ollama_model", S("settings.backend.ollama_model.pick", "Ollama model list"),
-@@ -449,2 +360,8 @@ public static class AiSettingsPage
+@@ -449,2 +373,8 @@ public static class AiSettingsPage
      private static void ConfigureDecision(ModSettingsSectionBuilder section) => section
 +                .AddIntSlider("gemini_combat_tokens", ModSettingsText.Literal("Gemini 战斗输出上限（Token）"),
 +                    B(s => s.GeminiCombatTokens, (s,v) => s.GeminiCombatTokens = v), 1024, 32768, 512)
@@ -746,7 +964,7 @@ index 1ed13a7..aad193e 100644
 +                    B(s => s.GeminiOtherTokens, (s,v) => s.GeminiOtherTokens = v), 1024, 32768, 512)
 +                .WithEntryVisibleWhen("gemini_other_tokens", () => IsBackend("Gemini"))
                  .AddIntSlider("decision_timeout", S("settings.decision.timeout", "Combat decision timeout (ms)"), DecisionTimeoutMs,
-@@ -529,207 +446,5 @@ public static class AiSettingsPage
+@@ -529,207 +459,5 @@ public static class AiSettingsPage
                      .WithEntryVisibleWhen("chat_history", () => AiSettingsStore.Current.EnableAIChat);
 -    private static void ConfigureVoice(ModSettingsSectionBuilder section) => section
 -                .AddToggle("voice_enabled", S("settings.voice.enabled", "Read AI lines aloud"), EnableVoice,
@@ -955,7 +1173,7 @@ index 1ed13a7..aad193e 100644
 -                    description: S("settings.solo.enabled.desc", "When enabled, the AI takes over singleplayer runs; interrupt or pause it from the chat box at any time."))
 +                    description: ModSettingsText.Literal("单人模式由 AI 接管，可在只读面板上暂停或继续。"))
                  .AddDynamicChoice("solo_character", S("settings.solo.character", "AI character"), SoloCharacter,
-@@ -770,12 +485,2 @@ public static class AiSettingsPage
+@@ -770,12 +498,2 @@ public static class AiSettingsPage
                          "Seconds the AI waits for dsh before using its own backend. When no dsh request arrived for that long, decisions skip the bridge entirely, so a connected-but-idle agent can no longer freeze the AI. 0 keeps waiting forever."))
 -                .AddToggle("agent_chat", S("settings.agent.chat", "Let dsh answer the in-game chat"), AgentChatToDsh,
 -                    description: S("settings.agent.chat.desc",
@@ -968,7 +1186,7 @@ index 1ed13a7..aad193e 100644
 -                    description: S("settings.agent.chat_fallback.desc",
 -                        "When dsh does not answer in time (or disconnects), let the configured backend reply so the chat panel never dead-ends. Late dsh replies to that line are refused to keep one voice."))
                  .AddParagraph("agent_status", ModSettingsText.Dynamic(DescribeAgentBridgeStatus))
-@@ -833,8 +538,5 @@ public static class AiSettingsPage
+@@ -833,8 +551,5 @@ public static class AiSettingsPage
                  {
 -                    var chat = AgentChatRelay.ShouldRelay
 -                        ? AiLoc.T("settings.agent.status.chat.dsh", " Chat is answered by dsh.")
@@ -978,11 +1196,11 @@ index 1ed13a7..aad193e 100644
 -                        ("Port", port), ("Count", clients.ToString())) + chat;
 +                        ("Port", port), ("Count", clients.ToString()));
                  }
-@@ -960,2 +662,3 @@ public static class AiSettingsPage
+@@ -960,2 +675,3 @@ public static class AiSettingsPage
              "OpenAI" => settings.OpenAiModel,
 +            "Gemini" => settings.GeminiModel,
              "Ollama" => settings.OllamaModel,
-@@ -1009,37 +712,2 @@ public static class AiSettingsPage
+@@ -1009,35 +725,15 @@ public static class AiSettingsPage
  
 -    private static void ReconnectLiveDanmaku(IModSettingsUiActionHost host)
 -    {
@@ -992,10 +1210,13 @@ index 1ed13a7..aad193e 100644
 -    }
 -
 -    private static void VerifyLiveLogin(IModSettingsUiActionHost host)
--    {
++    private static void UpdateProfile(IModSettingsUiActionHost host, bool restore)
+     {
 -        RitsuToastService.ShowInfo(AiLoc.T("toast.live_verifying", "Checking Bilibili login…"));
 -        _ = Task.Run(async () =>
--        {
++        var s = AiSettingsStore.Current;
++        if (restore && !s.RestoreProfile())
+         {
 -            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(20));
 -            var (success, message) = await LiveDanmakuService.VerifyLoginAsync(cts.Token);
 -            MainThread.Post(() =>
@@ -1013,14 +1234,19 @@ index 1ed13a7..aad193e 100644
 -    {
 -        AiSettingsStore.Current.BilibiliSessData = "";
 -        AiSettingsStore.Current.BilibiliBiliJct = "";
--        AiSettingsStore.Save();
++            RitsuToastService.ShowInfo("请先保存当前预设");
++            return;
++        }
++        if (!restore) s.SaveProfile();
+         AiSettingsStore.Save();
 -        LiveDanmakuService.RequestReconnect();
 -        RequestRefresh(host);
 -        RitsuToastService.ShowInfo(AiLoc.T("toast.live_login_cleared", "Bilibili login removed."));
--    }
--
-     private static void RequestRefresh(IModSettingsUiActionHost host)
-@@ -1050,8 +718,2 @@ public static class AiSettingsPage
++        if (restore) MainThread.Post(AiNames.NotifySettingsChanged);
++        host.RequestRefresh();
++        RitsuToastService.ShowInfo(s.ActiveBackend + (restore ? " 预设已恢复" : " 预设已保存"));
+     }
+@@ -1050,8 +746,2 @@ public static class AiSettingsPage
  
 -    /// <summary>Placeholder for a write-only cookie field, mirroring the API-key hint.</summary>
 -    private static ModSettingsText CookiePlaceholder(Func<AiSettings, string> read) =>
@@ -1029,13 +1255,13 @@ index 1ed13a7..aad193e 100644
 -            : AiLoc.T("settings.live.cookie.saved", "Saved — type a new value to replace it"));
 -
      /// <summary>
-@@ -1068,2 +730,5 @@ public static class AiSettingsPage
+@@ -1068,2 +758,5 @@ public static class AiSettingsPage
  
 +    private static void ClearGeminiApiKey(IModSettingsUiActionHost host) =>
 +        ClearApiKey(host, GeminiApiKey, s => s.GeminiApiKey = "");
 +
      private static void ClearOpenAiApiKey(IModSettingsUiActionHost host) =>
-@@ -1089,96 +754,2 @@ public static class AiSettingsPage
+@@ -1089,96 +782,2 @@ public static class AiSettingsPage
  
 -    // ---- Voice (MiniMax TTS) ------------------------------------------------
 -
@@ -1133,10 +1359,10 @@ index 1ed13a7..aad193e 100644
 -
      private static void CreatePersonality(IModSettingsUiActionHost host)
 diff --git a/AiTeammateCode/Settings/AiSettingsStore.cs b/AiTeammateCode/Settings/AiSettingsStore.cs
-index 2ed773a..2284814 100644
+index 2ed773a..8be3365 100644
 --- a/AiTeammateCode/Settings/AiSettingsStore.cs
 +++ b/AiTeammateCode/Settings/AiSettingsStore.cs
-@@ -83,12 +83,2 @@ public static class AiSettingsStore
+@@ -83,12 +83,6 @@ public static class AiSettingsStore
  
 -            var changes = new List<string>();
 -
@@ -1148,8 +1374,12 @@ index 2ed773a..2284814 100644
 -                changes.Add($"VoiceVolumeDb 0 → {settings.VoiceVolumeDb}");
 -            }
 -
++            foreach (var entry in settings.LastUsed.Concat(settings.Snapshots))
++                entry.Value.FillIdentity(settings, entry.Key);
++            if (!settings.Snapshots.ContainsKey(settings.ActiveBackend))
++                settings.SaveProfile();
              settings.SettingsSchemaVersion = AiSettings.CurrentSchemaVersion;
-@@ -96,6 +86,2 @@ public static class AiSettingsStore
+@@ -96,6 +90,2 @@ public static class AiSettingsStore
              Volatile.Write(ref _migrated, 1);
 -
 -            if (changes.Count > 0)
