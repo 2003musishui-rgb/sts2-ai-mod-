@@ -1,0 +1,1158 @@
+diff --git a/AiTeammate.json b/AiTeammate.json
+index 1f66361..979fedd 100644
+--- a/AiTeammate.json
++++ b/AiTeammate.json
+@@ -4,3 +4,3 @@
+   "author": "一条鱼丸_",
+-  "description": "多人模式中由 AI 操控的队友（独立人格、协作决策、聊天），支持单人「AI 独自爬塔」以及 B 站直播弹幕显示与 AI 弹幕互动。",
++  "description": "多人模式中由 AI 操控的队友，支持独立人格、协作决策和只读战术记录，也可开启单人自动爬塔。",
+   "version": "v2.5.1",
+@@ -15,2 +15,2 @@
+   ]
+-}
+\ No newline at end of file
++}
+diff --git a/AiTeammateCode/AiTeammateManager.cs b/AiTeammateCode/AiTeammateManager.cs
+index 29df894..0f245e4 100644
+--- a/AiTeammateCode/AiTeammateManager.cs
++++ b/AiTeammateCode/AiTeammateManager.cs
+@@ -21,3 +21,2 @@ using AiTeammate.AiTeammateCode.Patches;
+ using AiTeammate.AiTeammateCode.Localization;
+-using AiTeammate.AiTeammateCode.Voice;
+ using MegaCrit.Sts2.Core.Runs;
+@@ -109,13 +108,2 @@ public class AiTeammateManager
+ 
+-        // MiniMax TTS: listens to the chat transcript so every AI line path (combat, auto-chat,
+-        // player replies, dsh) is covered without touching each call site.
+-        try
+-        {
+-            TtsService.Instance.Attach(ChatManager);
+-        }
+-        catch (Exception ex)
+-        {
+-            MainFile.Logger.Warn($"[VOICE] 语音服务初始化失败: {ex.Message}");
+-        }
+-
+         MainFile.Logger.Info("AI 队友管理器初始化完成");
+diff --git a/AiTeammateCode/Backend/BackendFactory.cs b/AiTeammateCode/Backend/BackendFactory.cs
+index ed6cd90..7646a5e 100644
+--- a/AiTeammateCode/Backend/BackendFactory.cs
++++ b/AiTeammateCode/Backend/BackendFactory.cs
+@@ -19,2 +19,4 @@ public static class BackendFactory
+                 settings.OpenAiApiKey, settings.OpenAiModel, settings.OpenAiBaseUrl, settings.EnableModelThinking),
++            "Gemini" => new OpenAiBackend(settings.GeminiApiKey.Trim(), settings.GeminiModel.Trim(),
++                "https://generativelanguage.googleapis.com/v1beta/openai", gemini: true),
+             "Ollama" => new OllamaBackend(
+diff --git a/AiTeammateCode/Backend/BackendManager.cs b/AiTeammateCode/Backend/BackendManager.cs
+index d99795d..673ae3c 100644
+--- a/AiTeammateCode/Backend/BackendManager.cs
++++ b/AiTeammateCode/Backend/BackendManager.cs
+@@ -10,3 +10,3 @@ public class BackendManager
+ {
+-    private static readonly string[] Names = ["DeepSeek", "OpenAI", "Ollama"];
++    private static readonly string[] Names = ["DeepSeek", "OpenAI", "Ollama", "Gemini"];
+ 
+@@ -25,3 +25,3 @@ public class BackendManager
+             settings.OpenAiApiKey, settings.OpenAiModel, settings.OpenAiBaseUrl,
+-            settings.OllamaModel, settings.OllamaBaseUrl,
++            settings.GeminiApiKey, settings.GeminiModel, settings.OllamaModel, settings.OllamaBaseUrl,
+             settings.EnableModelThinking);
+diff --git a/AiTeammateCode/Backend/OpenAiBackend.cs b/AiTeammateCode/Backend/OpenAiBackend.cs
+index e727876..fcc8440 100644
+--- a/AiTeammateCode/Backend/OpenAiBackend.cs
++++ b/AiTeammateCode/Backend/OpenAiBackend.cs
+@@ -1,2 +1,2 @@
+-﻿using System.Diagnostics;
++using System.Diagnostics;
+ using System.Net.Http.Headers;
+@@ -9,4 +9,4 @@ public class OpenAiBackend : IAiBackend
+ {
+-    public string BackendName => "OpenAI";
+-    public string BackendVersion => "GPT-4o";
++    public string BackendName => _gemini ? "Gemini" : "OpenAI";
++    public string BackendVersion => _gemini ? _model : "GPT-4o";
+ 
+@@ -14,2 +14,3 @@ public class OpenAiBackend : IAiBackend
+     private readonly string _apiKey;
++    private readonly bool _gemini;
+     private readonly string _model;
+@@ -19,8 +20,13 @@ public class OpenAiBackend : IAiBackend
+ 
+-    public OpenAiBackend(string apiKey, string model = "gpt-4o", string baseUrl = "https://api.openai.com/v1", bool enableThinkingMode = false)
++    public OpenAiBackend(string apiKey, string model = "gpt-4o", string baseUrl = "https://api.openai.com/v1", bool enableThinkingMode = false, bool gemini = false)
+     {
+         _apiKey = apiKey;
+-        _model = model;
++        _gemini = gemini;
++        _model = gemini && model.StartsWith("models/") ? model[7..] : model;
+         _baseUrl = baseUrl.TrimEnd('/');
+-        _client = new HttpClient { Timeout = TimeSpan.FromSeconds(30) };
++        _client = gemini ? new HttpClient(new HttpClientHandler {
++            Proxy = new System.Net.WebProxy("http://127.0.0.1:7897"),
++            UseProxy = true, AllowAutoRedirect = false
++        }) : new HttpClient();
++        _client.Timeout = TimeSpan.FromSeconds(30);
+     }
+@@ -49,3 +55,3 @@ public class OpenAiBackend : IAiBackend
+                 ["messages"] = messages,
+-                ["max_tokens"] = request.MaxTokens,
++                ["max_tokens"] = _gemini ? Math.Max(1024, request.MaxTokens) : request.MaxTokens,
+                 ["temperature"] = request.Temperature
+@@ -53,7 +59,9 @@ public class OpenAiBackend : IAiBackend
+ 
++            if (_gemini)
++                body["reasoning_effort"] = "low";
+             if (request.TopP > 0)
+                 body["top_p"] = request.TopP;
+-            if (request.FrequencyPenalty != 0)
++            if (!_gemini && request.FrequencyPenalty != 0)
+                 body["frequency_penalty"] = request.FrequencyPenalty;
+-            if (request.PresencePenalty != 0)
++            if (!_gemini && request.PresencePenalty != 0)
+                 body["presence_penalty"] = request.PresencePenalty;
+@@ -128,3 +136,3 @@ public class OpenAiBackend : IAiBackend
+         var response = await SendAsync(request, ct);
+-        return response.IsSuccess;
++        return response.IsSuccess && (!_gemini || !string.IsNullOrWhiteSpace(response.Content));
+     }
+@@ -132,3 +140,27 @@ public class OpenAiBackend : IAiBackend
+     public Task<ModelListResult> ListModelsAsync(CancellationToken ct) =>
+-        ModelListClient.FetchOpenAiCompatibleAsync(_baseUrl, _apiKey, ct);
++        _gemini ? GeminiModels(ct) : ModelListClient.FetchOpenAiCompatibleAsync(_baseUrl, _apiKey, ct);
++
++    private async Task<ModelListResult> GeminiModels(CancellationToken ct)
++    {
++        if (!IsAvailable) return ModelListResult.Fail("请先保存 Gemini 密钥");
++        try
++        {
++            using var req = new HttpRequestMessage(HttpMethod.Get,
++                "https://generativelanguage.googleapis.com/v1beta/models?pageSize=1000");
++            req.Headers.Add("x-goog-api-key", _apiKey);
++            using var res = await _client.SendAsync(req, ct);
++            if (!res.IsSuccessStatusCode)
++                return ModelListResult.Fail($"Google 返回 HTTP {(int)res.StatusCode}，请检查密钥、地区及配额");
++            using var doc = JsonDocument.Parse(await res.Content.ReadAsStringAsync(ct));
++            var ids = doc.RootElement.GetProperty("models").EnumerateArray()
++                .Where(m => m.TryGetProperty("supportedGenerationMethods", out var methods)
++                    && methods.EnumerateArray().Any(x => x.GetString() == "generateContent"))
++                .Select(m => m.GetProperty("name").GetString() ?? "")
++                .Where(id => id.StartsWith("models/gemini-", StringComparison.Ordinal))
++                .Select(id => id[7..]).ToList();
++            return ids.Count > 0 ? ModelListResult.Ok(ids) : ModelListResult.Fail("没有可用的 Gemini 生成模型");
++        }
++        catch (OperationCanceledException) { return ModelListResult.Fail("请求超时，请检查 Clash 7897 端口"); }
++        catch (Exception e) { return ModelListResult.Fail("Gemini 连接失败，请检查 Clash 7897 端口：" + e.GetBaseException().Message); }
++    }
+ 
+diff --git a/AiTeammateCode/Bootstrap/ModBootstrap.cs b/AiTeammateCode/Bootstrap/ModBootstrap.cs
+index 631c82f..7fcd370 100644
+--- a/AiTeammateCode/Bootstrap/ModBootstrap.cs
++++ b/AiTeammateCode/Bootstrap/ModBootstrap.cs
+@@ -14,3 +14,3 @@ namespace AiTeammate.AiTeammateCode.Bootstrap;
+ /// postfix on <c>NGame._Ready</c> never fires on a real launch: the manager, the solo-climb
+-/// supervisor, the danmaku overlay and the dsh bridge all stayed dead until something else called
++/// supervisor and the dsh bridge all stayed dead until something else called
+ /// <see cref="NGamePatch.RefreshChatUi"/> — normally only the settings page button. That is why
+diff --git a/AiTeammateCode/Chat/ChatMessage.cs b/AiTeammateCode/Chat/ChatMessage.cs
+index 67a21c6..85de0a3 100644
+--- a/AiTeammateCode/Chat/ChatMessage.cs
++++ b/AiTeammateCode/Chat/ChatMessage.cs
+@@ -10,8 +10,2 @@ public enum ChatMessageType
+ 
+-/// <summary>
+-/// Where an AI line came from. The voice layer uses it to decide what to read aloud: with
+-/// <c>VoiceChatOnly</c> on (the default) only replies to a player message are spoken, while combat
+-/// chatter and unprompted small talk stay silent.
+-/// 台词来源：决定语音是否朗读（默认只读玩家聊天回复）。
+-/// </summary>
+ public enum ChatMessageSource
+diff --git a/AiTeammateCode/Decision/DecisionService.cs b/AiTeammateCode/Decision/DecisionService.cs
+index 9e236f8..2d468e6 100644
+--- a/AiTeammateCode/Decision/DecisionService.cs
++++ b/AiTeammateCode/Decision/DecisionService.cs
+@@ -191,2 +191,5 @@ public class DecisionService
+         // configurable out-of-combat limit, which the room patches also use as their outer cap.
++        var settings = AiSettingsStore.Current;
++        if (settings.ActiveBackend == "Gemini")
++            maxTokens = Math.Clamp(kind == "combat" ? settings.GeminiCombatTokens : settings.GeminiOtherTokens, 1024, 32768);
+         var baseTimeoutMs = string.Equals(kind, "combat", StringComparison.Ordinal)
+diff --git a/AiTeammateCode/ModPaths.cs b/AiTeammateCode/ModPaths.cs
+index cd12163..6271a9b 100644
+--- a/AiTeammateCode/ModPaths.cs
++++ b/AiTeammateCode/ModPaths.cs
+@@ -17,4 +17,2 @@ internal static class ModPaths
+ 
+-    /// <summary>MiniMax TTS audio cache (one file per unique line/voice combination). TTS 语音缓存。</summary>
+-    public const string VoiceDir = RootDir + "/voice";
+ 
+diff --git a/AiTeammateCode/Patches/NGamePatch.cs b/AiTeammateCode/Patches/NGamePatch.cs
+index 1517125..ef88396 100644
+--- a/AiTeammateCode/Patches/NGamePatch.cs
++++ b/AiTeammateCode/Patches/NGamePatch.cs
+@@ -20,3 +20,2 @@ using AiTeammate.AiTeammateCode.Localization;
+ using AiTeammate.AiTeammateCode.Personality;
+-using AiTeammate.AiTeammateCode.Live;
+ 
+@@ -37,3 +36,2 @@ public static class NGamePatch
+     private static VBoxContainer? _messageContainer;
+-    private static LineEdit? _inputField;
+     private static ScrollContainer? _scrollContainer;
+@@ -41,3 +39,2 @@ public static class NGamePatch
+     private static Button? _pauseButton;
+-    private static Button? _voiceButton;
+     private static Label? _chatTitleLabel;
+@@ -151,13 +148,2 @@ public static class NGamePatch
+ 
+-        // Live-danmaku overlay is independent of the AI-teammate chat panel; it lives on the game
+-        // root so it survives every room screen and manages its own visibility from settings.
+-        try
+-        {
+-            LiveDanmakuService.EnsureAttached(__instance);
+-        }
+-        catch (Exception ex)
+-        {
+-            MainFile.Logger.Warn($"创建直播弹幕服务失败: {ex.Message}");
+-        }
+-
+         // Solo climb watchdog: rebinds the AI if a loaded save comes up before the bind hooks ran.
+@@ -362,15 +348,2 @@ public static class NGamePatch
+ 
+-        // Speaker shortcut: toggles the same setting as the settings page (voice on/off).
+-        var voiceBtn = new Button();
+-        voiceBtn.Text = "♪";
+-        voiceBtn.CustomMinimumSize = new Vector2(24, 22);
+-        voiceBtn.TooltipText = AiLoc.T("chat.voice", "Voice");
+-        voiceBtn.Pressed += ToggleVoice;
+-        titleBar.AddChild(voiceBtn);
+-        _voiceButton = voiceBtn;
+-
+-        // The settings page writes the same flag, so poll it cheaply instead of tracking events.
+-        var voiceStateTimer = new Godot.Timer { WaitTime = 1.0, Autostart = true, OneShot = false };
+-        voiceStateTimer.Timeout += UpdateVoiceButton;
+-        _chatRoot.AddChild(voiceStateTimer);
+ 
+@@ -390,17 +363,2 @@ public static class NGamePatch
+ 
+-        var inputHbox = new HBoxContainer();
+-        inputHbox.AddThemeConstantOverride("separation", 4);
+-        mainVbox.AddChild(inputHbox);
+-
+-        _inputField = new LineEdit();
+-        _inputField.PlaceholderText = AiLoc.T("chat.placeholder", "Type a message...");
+-        _inputField.SizeFlagsHorizontal = Control.SizeFlags.ExpandFill;
+-        _inputField.CustomMinimumSize = new Vector2(0, 22);
+-        inputHbox.AddChild(_inputField);
+-
+-        var sendButton = new Button();
+-        sendButton.Text = AiLoc.T("chat.send", "Send");
+-        sendButton.CustomMinimumSize = new Vector2(48, 22);
+-        inputHbox.AddChild(sendButton);
+-
+         _minimizedButton = new Button();
+@@ -429,15 +387,2 @@ public static class NGamePatch
+ 
+-        void OnSend(string text)
+-        {
+-            var trimmed = text.Trim();
+-            if (string.IsNullOrWhiteSpace(trimmed))
+-                return;
+-
+-            _inputField?.Clear();
+-            _ = manager.ChatManager.HandlePlayerMessage(GetLocalPlayerName(), trimmed, System.Threading.CancellationToken.None);
+-        }
+-
+-        sendButton.Pressed += () => OnSend(_inputField?.Text ?? "");
+-        _inputField.TextSubmitted += OnSend;
+-
+         UpdateSoloChatControls();
+@@ -455,38 +400,2 @@ public static class NGamePatch
+ 
+-    /// <summary>
+-    /// The name the game shows for the local human player (the Steam persona name on Steam builds,
+-    /// the same string the nameplates print). Falls back to the localized "Player" only when the
+-    /// platform has no name for us. 聊天面板里玩家自己的显示名，即游戏实际显示的玩家名称。
+-    /// </summary>
+-    private static string GetLocalPlayerName()
+-    {
+-        try
+-        {
+-            // In a run the net service knows which platform we play on and who we are.
+-            var platform = RunManager.Instance?.NetService?.Platform;
+-            var netId = LocalContext.NetId;
+-            if (platform.HasValue && netId.HasValue)
+-            {
+-                var name = PlatformUtil.GetPlayerNameRaw(platform.Value, netId.Value);
+-                if (!string.IsNullOrWhiteSpace(name))
+-                    return name;
+-            }
+-
+-            // Lobby / character select: ask the primary platform account directly.
+-            var primary = PlatformUtil.PrimaryPlatform;
+-            if (primary != PlatformType.None)
+-            {
+-                var name = PlatformUtil.GetPlayerNameRaw(primary, PlatformUtil.GetLocalPlayerId(primary));
+-                if (!string.IsNullOrWhiteSpace(name))
+-                    return name;
+-            }
+-        }
+-        catch (Exception ex)
+-        {
+-            MainFile.Logger.Warn($"[Chat] 无法读取玩家名称: {ex.Message}");
+-        }
+-
+-        return AiLoc.T("chat.player_sender", "Player");
+-    }
+-
+     /// <summary>Shows/hides the solo-climb pause button and updates its state. 更新暂停按钮。</summary>
+@@ -509,52 +418,2 @@ public static class NGamePatch
+ 
+-        if (_inputField != null && GodotObject.IsInstanceValid(_inputField))
+-            _inputField.PlaceholderText = solo
+-                ? AiLoc.T("chat.placeholder.solo", "Talk to the AI (this interrupts it)...")
+-                : AiLoc.T("chat.placeholder", "Type a message...");
+-
+-        UpdateVoiceButton();
+-    }
+-
+-    /// <summary>Speaker shortcut: flips <c>EnableVoice</c> and persists it. 语音开关。</summary>
+-    private static void ToggleVoice()
+-    {
+-        try
+-        {
+-            var settings = Settings.AiSettingsStore.Current;
+-            var enabled = !settings.EnableVoice;
+-            settings.EnableVoice = enabled;
+-            Settings.AiSettingsStore.Save();
+-
+-            if (!enabled)
+-                Voice.TtsService.Instance.StopAll();
+-
+-            UpdateVoiceButton();
+-        }
+-        catch (Exception ex)
+-        {
+-            MainFile.Logger.Warn($"[VOICE] 切换语音开关失败: {ex.Message}");
+-        }
+-    }
+-
+-    /// <summary>Keeps the speaker button in sync with the live setting (the settings page writes it too).</summary>
+-    private static void UpdateVoiceButton()
+-    {
+-        var button = _voiceButton;
+-        if (button == null || !GodotObject.IsInstanceValid(button))
+-            return;
+-
+-        bool enabled;
+-        try
+-        {
+-            enabled = Settings.AiSettingsStore.Current.EnableVoice;
+-        }
+-        catch
+-        {
+-            enabled = false;
+-        }
+-
+-        button.TooltipText = enabled
+-            ? AiLoc.T("chat.voice_on", "Voice on (click to mute)")
+-            : AiLoc.T("chat.voice_off", "Voice off (click to enable)");
+-        button.Modulate = enabled ? Colors.White : new Color(1f, 1f, 1f, 0.45f);
+     }
+diff --git a/AiTeammateCode/Settings/AiSettings.cs b/AiTeammateCode/Settings/AiSettings.cs
+index bf73277..aa6353e 100644
+--- a/AiTeammateCode/Settings/AiSettings.cs
++++ b/AiTeammateCode/Settings/AiSettings.cs
+@@ -4,12 +4,2 @@ namespace AiTeammate.AiTeammateCode.Settings;
+ 
+-/// <summary>Scrolling direction of the live-danmaku overlay. 弹幕滚动方向。</summary>
+-public enum DanmakuDirection
+-{
+-    /// <summary>Text enters from the left and moves right. 从左向右。</summary>
+-    LeftToRight = 0,
+-
+-    /// <summary>Text enters from the right and moves left (the usual video-danmaku direction). 从右向左。</summary>
+-    RightToLeft = 1
+-}
+-
+ /// <summary>
+@@ -35,2 +25,4 @@ public sealed class AiSettings
+     public string ActiveBackend { get; set; } = "DeepSeek";
++    public int GeminiCombatTokens { get; set; } = 5120;
++    public int GeminiOtherTokens { get; set; } = 2560;
+ 
+@@ -43,2 +35,4 @@ public sealed class AiSettings
+     public string OpenAiModel { get; set; } = "gpt-4o";
++    public string GeminiApiKey { get; set; } = "";
++    public string GeminiModel { get; set; } = "gemini-3.8-flash";
+     public string OpenAiBaseUrl { get; set; } = "https://api.openai.com/v1";
+@@ -96,47 +90,2 @@ public sealed class AiSettings
+ 
+-    // ---- Bilibili live danmaku ----
+-
+-    /// <summary>Shows the live-room danmaku overlay in game. 在游戏内显示 B 站直播弹幕。</summary>
+-    public bool EnableBilibiliDanmaku { get; set; }
+-
+-    /// <summary>Live room id or URL, for example <c>21452505</c>. 直播间房间号或链接。</summary>
+-    public string BilibiliRoomId { get; set; } = "";
+-
+-    /// <summary>Longest danmaku text shown on screen (characters). 屏幕上弹幕文字的最大字数。</summary>
+-    public int DanmakuMaxChars { get; set; } = 50;
+-
+-    /// <summary>Whether danmaku text enters from the left or the right. 弹幕滚动方向。</summary>
+-    public DanmakuDirection DanmakuMoveDirection { get; set; } = DanmakuDirection.RightToLeft;
+-
+-    /// <summary>Scroll speed in pixels per second at a 1080p viewport height. 弹幕速度（1080p 下的像素/秒）。</summary>
+-    public int DanmakuSpeed { get; set; } = 220;
+-
+-    /// <summary>Danmaku font size in pixels. 弹幕字号。</summary>
+-    public int DanmakuFontSize { get; set; } = 20;
+-
+-    /// <summary>Danmaku text opacity in percent. 弹幕不透明度（百分比）。</summary>
+-    public int DanmakuOpacity { get; set; } = 100;
+-
+-    /// <summary>Shows the sender's Bilibili avatar next to the text. 弹幕前显示发送者头像。</summary>
+-    public bool DanmakuShowAvatar { get; set; } = true;
+-
+-    /// <summary>In multiplayer, only the host's screen shows the danmaku. 多人模式下只在房主屏幕上显示。</summary>
+-    public bool DanmakuHostOnly { get; set; } = true;
+-
+-    /// <summary>Percentage of the screen height used by the danmaku lanes. 弹幕区域占屏幕高度百分比。</summary>
+-    public int DanmakuAreaPercent { get; set; } = 55;
+-
+-    // Stored as-is; the settings page only ever displays them masked. 登录 Cookie，仅存储不回显。
+-    public string BilibiliSessData { get; set; } = "";
+-    public string BilibiliBiliJct { get; set; } = "";
+-
+-    /// <summary>Lets the AI reply to live-room danmaku (requires a logged-in Bilibili account). 允许 AI 回复弹幕。</summary>
+-    public bool EnableDanmakuAiChat { get; set; } = true;
+-
+-    /// <summary>Minimum time between two AI danmaku replies. 两次 AI 弹幕回复的最小间隔。</summary>
+-    public int DanmakuAiChatCooldownMs { get; set; } = 30000;
+-
+-    /// <summary>How many recent danmaku are shown to the AI in one reply request. 每次回复参考的弹幕条数。</summary>
+-    public int DanmakuAiChatBatchSize { get; set; } = 6;
+-
+     // ---- Identity ----
+@@ -165,82 +114,2 @@ public sealed class AiSettings
+ 
+-    // ---- Voice (MiniMax TTS) ----
+-
+-    /// <summary>Reads AI lines aloud through MiniMax text-to-speech. 用 MiniMax 语音朗读 AI 台词。</summary>
+-    public bool EnableVoice { get; set; }
+-
+-    /// <summary>MiniMax API key (write-only in the UI, like the backend keys). MiniMax 接口密钥。</summary>
+-    public string MiniMaxApiKey { get; set; } = "";
+-
+-    /// <summary>
+-    /// MiniMax endpoint; the north-China host <c>https://api-bj.minimaxi.com</c> answers faster for
+-    /// mainland players. 语音接口地址。
+-    /// </summary>
+-    public string MiniMaxBaseUrl { get; set; } = "https://api.minimax.cn";
+-
+-    /// <summary>TTS model id. <c>speech-2.8-turbo</c> is the fast/cheap default. 语音模型。</summary>
+-    public string VoiceModel { get; set; } = "speech-2.8-turbo";
+-
+-    /// <summary>Voice id; cloned and designed voices use the same field. 音色 ID。</summary>
+-    public string VoiceId { get; set; } = "male-qn-qingse";
+-
+-    /// <summary>Speech speed in percent, 50–200. 语速（百分比）。</summary>
+-    public int VoiceSpeedPercent { get; set; } = 100;
+-
+-    /// <summary>Pitch shift, -12..12. 音调。</summary>
+-    public int VoicePitch { get; set; }
+-
+-    /// <summary>Emotion for the voice; <c>auto</c> lets the model pick. 情绪。</summary>
+-    public string VoiceEmotion { get; set; } = "auto";
+-
+-    /// <summary>
+-    /// Volume of the dedicated voice bus in dB. The voice no longer rides the game's SFX bus
+-    /// (which the game attenuates by <c>slider²</c>), and MiniMax output sits around -19.5 LUFS,
+-    /// so the default is a positive offset rather than 0. 语音音量：独立语音总线的增益（dB）。
+-    /// </summary>
+-    public int VoiceVolumeDb { get; set; } = 6;
+-
+-    /// <summary>
+-    /// Only read replies to a player chat message; combat chatter and unprompted small talk stay
+-    /// silent. On by default. 只朗读玩家聊天回复，不读战斗台词。
+-    /// </summary>
+-    public bool VoiceChatOnly { get; set; } = true;
+-
+-    /// <summary>
+-    /// Also read aloud the short replies the AI posts to a Bilibili live room. Viewer danmaku is
+-    /// never spoken (a scrolling chat would talk over the game and burn the budget).
+-    /// 朗读 AI 自己发出的直播弹幕；观众弹幕不读。
+-    /// </summary>
+-    public bool VoiceReadDanmaku { get; set; } = true;
+-
+-    /// <summary>Longest text sent in one synthesis request, in characters. 单次合成最大字数。</summary>
+-    public int VoiceMaxChars { get; set; } = 120;
+-
+-    /// <summary>Client-side request cap per minute (MiniMax allows 10 free / 20 paid). 每分钟请求数。</summary>
+-    public int VoiceRequestsPerMinute { get; set; } = 12;
+-
+-    /// <summary>Billed-character budget per run, 0 = unlimited. 每局字符预算。</summary>
+-    public int VoiceBudgetCharsPerRun { get; set; } = 20000;
+-
+-    /// <summary>Billed-character budget per hour, 0 = unlimited. 每小时字符预算。</summary>
+-    public int VoiceBudgetCharsPerHour { get; set; } = 8000;
+-
+-    /// <summary>
+-    /// Only the host plays voice. Off by default: every client synthesizes its own audio, so the
+-    /// AI's voice is heard by everyone, at the cost of one request per listening client.
+-    /// 仅房主播放语音（默认关：每人都能听到）。
+-    /// </summary>
+-    public bool VoiceHostOnly { get; set; }
+-
+-    /// <summary>Cut the previous line when a new one starts. 新台词打断旧台词。</summary>
+-    public bool VoiceInterrupt { get; set; } = true;
+-
+-    /// <summary>Cache synthesized audio on disk; a hit costs nothing. 语音缓存。</summary>
+-    public bool VoiceCacheEnabled { get; set; } = true;
+-
+-    /// <summary>Maximum cached audio files. 缓存文件上限。</summary>
+-    public int VoiceCacheMaxFiles { get; set; } = 300;
+-
+-    /// <summary>Maximum cache size in megabytes. 缓存大小上限（MB）。</summary>
+-    public int VoiceCacheMaxMegabytes { get; set; } = 30;
+-
+     // ---- Solo climb ----
+@@ -333,2 +202,4 @@ public sealed class AiSettings
+         ActiveBackend = defaults.ActiveBackend;
++        GeminiCombatTokens = defaults.GeminiCombatTokens;
++        GeminiOtherTokens = defaults.GeminiOtherTokens;
+         DeepSeekApiKey = defaults.DeepSeekApiKey;
+@@ -338,2 +209,4 @@ public sealed class AiSettings
+         OpenAiModel = defaults.OpenAiModel;
++        GeminiApiKey = defaults.GeminiApiKey;
++        GeminiModel = defaults.GeminiModel;
+         OpenAiBaseUrl = defaults.OpenAiBaseUrl;
+@@ -353,17 +226,2 @@ public sealed class AiSettings
+ 
+-        EnableBilibiliDanmaku = defaults.EnableBilibiliDanmaku;
+-        BilibiliRoomId = defaults.BilibiliRoomId;
+-        DanmakuMaxChars = defaults.DanmakuMaxChars;
+-        DanmakuMoveDirection = defaults.DanmakuMoveDirection;
+-        DanmakuSpeed = defaults.DanmakuSpeed;
+-        DanmakuFontSize = defaults.DanmakuFontSize;
+-        DanmakuOpacity = defaults.DanmakuOpacity;
+-        DanmakuShowAvatar = defaults.DanmakuShowAvatar;
+-        DanmakuHostOnly = defaults.DanmakuHostOnly;
+-        DanmakuAreaPercent = defaults.DanmakuAreaPercent;
+-        BilibiliSessData = defaults.BilibiliSessData;
+-        BilibiliBiliJct = defaults.BilibiliBiliJct;
+-        EnableDanmakuAiChat = defaults.EnableDanmakuAiChat;
+-        DanmakuAiChatCooldownMs = defaults.DanmakuAiChatCooldownMs;
+-        DanmakuAiChatBatchSize = defaults.DanmakuAiChatBatchSize;
+ 
+@@ -382,22 +240,2 @@ public sealed class AiSettings
+ 
+-        EnableVoice = defaults.EnableVoice;
+-        MiniMaxApiKey = defaults.MiniMaxApiKey;
+-        MiniMaxBaseUrl = defaults.MiniMaxBaseUrl;
+-        VoiceModel = defaults.VoiceModel;
+-        VoiceId = defaults.VoiceId;
+-        VoiceSpeedPercent = defaults.VoiceSpeedPercent;
+-        VoicePitch = defaults.VoicePitch;
+-        VoiceEmotion = defaults.VoiceEmotion;
+-        VoiceVolumeDb = defaults.VoiceVolumeDb;
+-        VoiceChatOnly = defaults.VoiceChatOnly;
+-        VoiceReadDanmaku = defaults.VoiceReadDanmaku;
+-        VoiceMaxChars = defaults.VoiceMaxChars;
+-        VoiceRequestsPerMinute = defaults.VoiceRequestsPerMinute;
+-        VoiceBudgetCharsPerRun = defaults.VoiceBudgetCharsPerRun;
+-        VoiceBudgetCharsPerHour = defaults.VoiceBudgetCharsPerHour;
+-        VoiceHostOnly = defaults.VoiceHostOnly;
+-        VoiceInterrupt = defaults.VoiceInterrupt;
+-        VoiceCacheEnabled = defaults.VoiceCacheEnabled;
+-        VoiceCacheMaxFiles = defaults.VoiceCacheMaxFiles;
+-        VoiceCacheMaxMegabytes = defaults.VoiceCacheMaxMegabytes;
+ 
+diff --git a/AiTeammateCode/Settings/AiSettingsPage.cs b/AiTeammateCode/Settings/AiSettingsPage.cs
+index 1ed13a7..aad193e 100644
+--- a/AiTeammateCode/Settings/AiSettingsPage.cs
++++ b/AiTeammateCode/Settings/AiSettingsPage.cs
+@@ -12,4 +12,2 @@ using AiTeammate.AiTeammateCode.Solo;
+ using AiTeammate.AiTeammateCode.Localization;
+-using AiTeammate.AiTeammateCode.Live;
+-using AiTeammate.AiTeammateCode.Voice;
+ 
+@@ -26,3 +24,3 @@ public static class AiSettingsPage
+ 
+-    private static readonly string[] BackendNames = ["DeepSeek", "OpenAI", "Ollama"];
++    private static readonly string[] BackendNames = ["DeepSeek", "OpenAI", "Ollama", "Gemini"];
+ 
+@@ -39,6 +37,2 @@ public static class AiSettingsPage
+ 
+-    private static ModSettingsValueBinding<AiSettings, DanmakuDirection> B(
+-        Func<AiSettings, DanmakuDirection> get, Action<AiSettings, DanmakuDirection> set) =>
+-        new(MainFile.ModId, AiSettingsStore.DataKey, SaveScope.Global, get, set);
+-
+     private static readonly ModSettingsValueBinding<AiSettings, string> ActiveBackend =
+@@ -62,2 +56,7 @@ public static class AiSettingsPage
+         B(s => s.OpenAiModel, (s, v) => s.OpenAiModel = v);
++    private static readonly ModSettingsValueBinding<AiSettings, string> GeminiApiKey =
++        B(_ => "",
++            (s, v) => { if (!string.IsNullOrEmpty(v)) s.GeminiApiKey = v; });
++    private static readonly ModSettingsValueBinding<AiSettings, string> GeminiModel =
++        B(s => s.GeminiModel, (s, v) => s.GeminiModel = v);
+     private static readonly ModSettingsValueBinding<AiSettings, string> OpenAiBaseUrl =
+@@ -95,40 +94,2 @@ public static class AiSettingsPage
+ 
+-    // ---- Bilibili live danmaku bindings ----
+-
+-    private static readonly ModSettingsValueBinding<AiSettings, bool> EnableBilibiliDanmaku =
+-        B(s => s.EnableBilibiliDanmaku, (s, v) => s.EnableBilibiliDanmaku = v);
+-    private static readonly ModSettingsValueBinding<AiSettings, string> BilibiliRoomId =
+-        B(s => s.BilibiliRoomId, (s, v) => s.BilibiliRoomId = v);
+-    private static readonly ModSettingsValueBinding<AiSettings, int> DanmakuMaxChars =
+-        B(s => s.DanmakuMaxChars, (s, v) => s.DanmakuMaxChars = v);
+-    private static readonly ModSettingsValueBinding<AiSettings, DanmakuDirection> DanmakuMoveDirection =
+-        B(s => s.DanmakuMoveDirection, (s, v) => s.DanmakuMoveDirection = v);
+-    private static readonly ModSettingsValueBinding<AiSettings, int> DanmakuSpeed =
+-        B(s => s.DanmakuSpeed, (s, v) => s.DanmakuSpeed = v);
+-    private static readonly ModSettingsValueBinding<AiSettings, int> DanmakuFontSize =
+-        B(s => s.DanmakuFontSize, (s, v) => s.DanmakuFontSize = v);
+-    private static readonly ModSettingsValueBinding<AiSettings, int> DanmakuOpacity =
+-        B(s => s.DanmakuOpacity, (s, v) => s.DanmakuOpacity = v);
+-    private static readonly ModSettingsValueBinding<AiSettings, bool> DanmakuShowAvatar =
+-        B(s => s.DanmakuShowAvatar, (s, v) => s.DanmakuShowAvatar = v);
+-    private static readonly ModSettingsValueBinding<AiSettings, bool> DanmakuHostOnly =
+-        B(s => s.DanmakuHostOnly, (s, v) => s.DanmakuHostOnly = v);
+-    private static readonly ModSettingsValueBinding<AiSettings, int> DanmakuAreaPercent =
+-        B(s => s.DanmakuAreaPercent, (s, v) => s.DanmakuAreaPercent = v);
+-
+-    // Cookies are write-only in the UI, like the API keys.
+-    private static readonly ModSettingsValueBinding<AiSettings, string> BilibiliSessData =
+-        B(_ => "",
+-            (s, v) => { if (!string.IsNullOrEmpty(v)) s.BilibiliSessData = v; });
+-    private static readonly ModSettingsValueBinding<AiSettings, string> BilibiliBiliJct =
+-        B(_ => "",
+-            (s, v) => { if (!string.IsNullOrEmpty(v)) s.BilibiliBiliJct = v; });
+-
+-    private static readonly ModSettingsValueBinding<AiSettings, bool> EnableDanmakuAiChat =
+-        B(s => s.EnableDanmakuAiChat, (s, v) => s.EnableDanmakuAiChat = v);
+-    private static readonly ModSettingsValueBinding<AiSettings, int> DanmakuAiChatCooldownMs =
+-        B(s => s.DanmakuAiChatCooldownMs, (s, v) => s.DanmakuAiChatCooldownMs = v);
+-    private static readonly ModSettingsValueBinding<AiSettings, int> DanmakuAiChatBatchSize =
+-        B(s => s.DanmakuAiChatBatchSize, (s, v) => s.DanmakuAiChatBatchSize = v);
+-
+     private static readonly ModSettingsValueBinding<AiSettings, string> ActivePersonality =
+@@ -164,52 +125,2 @@ public static class AiSettingsPage
+ 
+-    // ---- Voice (MiniMax TTS) ----
+-
+-    private static readonly ModSettingsValueBinding<AiSettings, bool> EnableVoice =
+-        B(s => s.EnableVoice,
+-            (s, v) =>
+-            {
+-                s.EnableVoice = v;
+-                if (!v)
+-                    TtsService.Instance.StopAll();
+-            });
+-    private static readonly ModSettingsValueBinding<AiSettings, string> MiniMaxApiKey =
+-        B(_ => "",
+-            (s, v) => { if (!string.IsNullOrEmpty(v)) s.MiniMaxApiKey = v; });
+-    private static readonly ModSettingsValueBinding<AiSettings, string> MiniMaxBaseUrl =
+-        B(s => s.MiniMaxBaseUrl, (s, v) => s.MiniMaxBaseUrl = v);
+-    private static readonly ModSettingsValueBinding<AiSettings, string> VoiceModel =
+-        B(s => s.VoiceModel, (s, v) => s.VoiceModel = v);
+-    private static readonly ModSettingsValueBinding<AiSettings, string> VoiceId =
+-        B(s => s.VoiceId, (s, v) => s.VoiceId = v);
+-    private static readonly ModSettingsValueBinding<AiSettings, int> VoiceSpeedPercent =
+-        B(s => s.VoiceSpeedPercent, (s, v) => s.VoiceSpeedPercent = v);
+-    private static readonly ModSettingsValueBinding<AiSettings, int> VoicePitch =
+-        B(s => s.VoicePitch, (s, v) => s.VoicePitch = v);
+-    private static readonly ModSettingsValueBinding<AiSettings, string> VoiceEmotion =
+-        B(s => s.VoiceEmotion, (s, v) => s.VoiceEmotion = v);
+-    private static readonly ModSettingsValueBinding<AiSettings, int> VoiceVolumeDb =
+-        B(s => s.VoiceVolumeDb, (s, v) => s.VoiceVolumeDb = v);
+-    private static readonly ModSettingsValueBinding<AiSettings, bool> VoiceChatOnly =
+-        B(s => s.VoiceChatOnly, (s, v) => s.VoiceChatOnly = v);
+-    private static readonly ModSettingsValueBinding<AiSettings, bool> VoiceReadDanmaku =
+-        B(s => s.VoiceReadDanmaku, (s, v) => s.VoiceReadDanmaku = v);
+-    private static readonly ModSettingsValueBinding<AiSettings, int> VoiceMaxChars =
+-        B(s => s.VoiceMaxChars, (s, v) => s.VoiceMaxChars = v);
+-    private static readonly ModSettingsValueBinding<AiSettings, int> VoiceRequestsPerMinute =
+-        B(s => s.VoiceRequestsPerMinute, (s, v) => s.VoiceRequestsPerMinute = v);
+-    private static readonly ModSettingsValueBinding<AiSettings, int> VoiceBudgetCharsPerRun =
+-        B(s => s.VoiceBudgetCharsPerRun, (s, v) => s.VoiceBudgetCharsPerRun = v);
+-    private static readonly ModSettingsValueBinding<AiSettings, int> VoiceBudgetCharsPerHour =
+-        B(s => s.VoiceBudgetCharsPerHour, (s, v) => s.VoiceBudgetCharsPerHour = v);
+-    private static readonly ModSettingsValueBinding<AiSettings, bool> VoiceHostOnly =
+-        B(s => s.VoiceHostOnly, (s, v) => s.VoiceHostOnly = v);
+-    private static readonly ModSettingsValueBinding<AiSettings, bool> VoiceInterrupt =
+-        B(s => s.VoiceInterrupt, (s, v) => s.VoiceInterrupt = v);
+-    private static readonly ModSettingsValueBinding<AiSettings, bool> VoiceCacheEnabled =
+-        B(s => s.VoiceCacheEnabled, (s, v) => s.VoiceCacheEnabled = v);
+-    private static readonly ModSettingsValueBinding<AiSettings, int> VoiceCacheMaxFiles =
+-        B(s => s.VoiceCacheMaxFiles, (s, v) => s.VoiceCacheMaxFiles = v);
+-    private static readonly ModSettingsValueBinding<AiSettings, int> VoiceCacheMaxMegabytes =
+-        B(s => s.VoiceCacheMaxMegabytes, (s, v) => s.VoiceCacheMaxMegabytes = v);
+-
+     private static readonly ModSettingsValueBinding<AiSettings, bool> EnableSoloClimb =
+@@ -233,8 +144,2 @@ public static class AiSettingsPage
+         B(s => s.AgentFallbackSeconds, (s, v) => s.AgentFallbackSeconds = v);
+-    private static readonly ModSettingsValueBinding<AiSettings, bool> AgentChatToDsh =
+-        B(s => s.AgentChatToDsh, (s, v) => s.AgentChatToDsh = v);
+-    private static readonly ModSettingsValueBinding<AiSettings, int> AgentChatReplyTimeout =
+-        B(s => s.AgentChatReplyTimeoutSeconds, (s, v) => s.AgentChatReplyTimeoutSeconds = v);
+-    private static readonly ModSettingsValueBinding<AiSettings, bool> AgentChatFallback =
+-        B(s => s.AgentChatFallbackToBackend, (s, v) => s.AgentChatFallbackToBackend = v);
+     private static readonly ModSettingsValueBinding<AiSettings, bool> AutoLaunchAgentSession =
+@@ -305,8 +210,2 @@ public static class AiSettingsPage
+             S("settings.section.chat.desc", "聊天面板、气泡、冷却与自动搭话。"));
+-        RegisterCategoryPage("voice", 50, ConfigureVoice,
+-            S("settings.section.voice", "AI Voice (MiniMax TTS)"),
+-            S("settings.section.voice.desc", "MiniMax 语音朗读：音色、音量、预算与缓存。"));
+-        RegisterCategoryPage("live", 60, ConfigureLive,
+-            S("settings.section.live", "Bilibili Live Danmaku"),
+-            S("settings.section.live.desc", "B站直播间弹幕接入与 AI 回复。"));
+         RegisterCategoryPage("solo", 70, ConfigureSolo,
+@@ -343,8 +242,2 @@ public static class AiSettingsPage
+                     S("settings.section.chat.desc", "聊天面板、气泡、冷却与自动搭话。"))
+-                .AddSubpage("open_voice", S("settings.section.voice", "AI Voice (MiniMax TTS)"), "voice",
+-                    S("settings.category.open", "Open"),
+-                    S("settings.section.voice.desc", "MiniMax 语音朗读：音色、音量、预算与缓存。"))
+-                .AddSubpage("open_live", S("settings.section.live", "Bilibili Live Danmaku"), "live",
+-                    S("settings.category.open", "Open"),
+-                    S("settings.section.live.desc", "B站直播间弹幕接入与 AI 回复。"))
+                 .AddSubpage("open_solo", S("settings.section.solo", "Solo Climb"), "solo",
+@@ -428,2 +321,20 @@ public static class AiSettingsPage
+                     .WithEntryVisibleWhen("openai_api_key_clear", () => IsBackend("OpenAI"))
++                .AddString("gemini_api_key", ModSettingsText.Literal("Gemini API 密钥"), GeminiApiKey,
++                    placeholder: ApiKeyPlaceholder(s => s.GeminiApiKey),
++                    description: ModSettingsText.Literal("仅发往 Google 官方接口。密钥保存在本机，留空不更改。"))
++                    .WithEntryVisibleWhen("gemini_api_key", () => IsBackend("Gemini"))
++                .AddDynamicChoice("gemini_model", ModSettingsText.Literal("Gemini 模型列表"),
++                    GeminiModel,
++                    () => BuildModelOptions("Gemini", AiSettingsStore.Current.GeminiModel),
++                    description: S("settings.backend.model_pick.desc",
++                        "Models reported by the endpoint. Pick one to use it; “Fetch models” refreshes this list."),
++                    presentation: ModSettingsChoicePresentation.Dropdown)
++                    .WithEntryVisibleWhen("gemini_model", () => IsBackend("Gemini"))
++                .AddString("gemini_manual", ModSettingsText.Literal("手动填写 Gemini 模型 ID"), GeminiModel)
++                    .WithEntryVisibleWhen("gemini_manual", () => IsBackend("Gemini"))
++                .AddButton("gemini_api_key_clear", ModSettingsText.Literal("清除 Gemini 密钥"),
++                    ModSettingsText.Literal("清除密钥"), ClearGeminiApiKey,
++                    ModSettingsButtonTone.Normal,
++                    ModSettingsText.Literal("删除本机保存的 Gemini 密钥。"))
++                    .WithEntryVisibleWhen("gemini_api_key_clear", () => IsBackend("Gemini"))
+                 .AddDynamicChoice("ollama_model", S("settings.backend.ollama_model.pick", "Ollama model list"),
+@@ -449,2 +360,8 @@ public static class AiSettingsPage
+     private static void ConfigureDecision(ModSettingsSectionBuilder section) => section
++                .AddIntSlider("gemini_combat_tokens", ModSettingsText.Literal("Gemini 战斗输出上限（Token）"),
++                    B(s => s.GeminiCombatTokens, (s,v) => s.GeminiCombatTokens = v), 1024, 32768, 512)
++                .WithEntryVisibleWhen("gemini_combat_tokens", () => IsBackend("Gemini"))
++                .AddIntSlider("gemini_other_tokens", ModSettingsText.Literal("Gemini 非战斗输出上限（Token）"),
++                    B(s => s.GeminiOtherTokens, (s,v) => s.GeminiOtherTokens = v), 1024, 32768, 512)
++                .WithEntryVisibleWhen("gemini_other_tokens", () => IsBackend("Gemini"))
+                 .AddIntSlider("decision_timeout", S("settings.decision.timeout", "Combat decision timeout (ms)"), DecisionTimeoutMs,
+@@ -529,207 +446,5 @@ public static class AiSettingsPage
+                     .WithEntryVisibleWhen("chat_history", () => AiSettingsStore.Current.EnableAIChat);
+-    private static void ConfigureVoice(ModSettingsSectionBuilder section) => section
+-                .AddToggle("voice_enabled", S("settings.voice.enabled", "Read AI lines aloud"), EnableVoice,
+-                    description: S("settings.voice.enabled.desc",
+-                        "Synthesizes AI speech with MiniMax TTS and plays it on a dedicated voice channel. Voice never blocks combat, and a failed request stays silent."))
+-                .AddString("voice_api_key", S("settings.voice.key", "MiniMax API key"), MiniMaxApiKey,
+-                    placeholder: ApiKeyPlaceholder(s => s.MiniMaxApiKey),
+-                    description: S("settings.voice.key.desc",
+-                        "The saved key is never shown. Paste a new key to replace it."))
+-                    .WithEntryVisibleWhen("voice_api_key", () => AiSettingsStore.Current.EnableVoice)
+-                .AddString("voice_base_url", S("settings.voice.base_url", "MiniMax base URL"), MiniMaxBaseUrl,
+-                    description: S("settings.voice.base_url.desc",
+-                        "Default https://api.minimax.cn. Mainland players can try https://api-bj.minimaxi.com for the lowest latency."))
+-                    .WithEntryVisibleWhen("voice_base_url", () => AiSettingsStore.Current.EnableVoice)
+-                .AddChoice("voice_model", S("settings.voice.model", "TTS model"), VoiceModel,
+-                    MiniMaxTtsClient.KnownModels.Select(model =>
+-                        new ModSettingsChoiceOption<string>(model, ModSettingsText.Literal(model))),
+-                    description: S("settings.voice.model.desc",
+-                        "speech-2.8-turbo is the fastest and cheapest; the -hd models sound better and cost more."),
+-                    presentation: ModSettingsChoicePresentation.Dropdown)
+-                    .WithEntryVisibleWhen("voice_model", () => AiSettingsStore.Current.EnableVoice)
+-                .AddString("voice_id", S("settings.voice.id", "Voice id"), VoiceId,
+-                    description: S("settings.voice.id.desc",
+-                        "A system voice id, or a cloned/designed voice id. Use “Fetch voices” below to list what this account can use."))
+-                    .WithEntryVisibleWhen("voice_id", () => AiSettingsStore.Current.EnableVoice)
+-                .AddDynamicChoice("voice_pick", S("settings.voice.pick", "Voices reported by MiniMax"), VoiceId,
+-                    BuildVoiceOptions,
+-                    description: S("settings.voice.pick.desc",
+-                        "Filled by “Fetch voices”. Selecting a row writes its id into the field above."),
+-                    presentation: ModSettingsChoicePresentation.Dropdown)
+-                    .WithEntryVisibleWhen("voice_pick", () => AiSettingsStore.Current.EnableVoice)
+-                .AddButton("voice_fetch", S("settings.voice.fetch.label", "Voice list"),
+-                    S("settings.voice.fetch.button", "Fetch voices"), FetchVoices,
+-                    ModSettingsButtonTone.Normal,
+-                    S("settings.voice.fetch.desc",
+-                        "Asks MiniMax which voices the account can use (system, cloned and designed)."))
+-                    .WithEntryVisibleWhen("voice_fetch", () => AiSettingsStore.Current.EnableVoice)
+-                .AddButton("voice_test", S("settings.voice.test.label", "Preview"),
+-                    S("settings.voice.test.button", "Play sample"), TestVoice,
+-                    ModSettingsButtonTone.Accent,
+-                    S("settings.voice.test.desc", "Synthesizes one short line so you can hear the selected voice."))
+-                    .WithEntryVisibleWhen("voice_test", () => AiSettingsStore.Current.EnableVoice)
+-                .AddIntSlider("voice_speed", S("settings.voice.speed", "Speed"), VoiceSpeedPercent,
+-                    50, 200, 5, valueFormatter: value => value + "%",
+-                    description: S("settings.voice.speed.desc", "100% is the voice's natural pace."))
+-                    .WithEntryVisibleWhen("voice_speed", () => AiSettingsStore.Current.EnableVoice)
+-                .AddIntSlider("voice_pitch", S("settings.voice.pitch", "Pitch"), VoicePitch,
+-                    -12, 12, 1, description: S("settings.voice.pitch.desc", "0 keeps the original pitch."))
+-                    .WithEntryVisibleWhen("voice_pitch", () => AiSettingsStore.Current.EnableVoice)
+-                .AddChoice("voice_emotion", S("settings.voice.emotion", "Emotion"), VoiceEmotion,
+-                    MiniMaxTtsClient.KnownEmotions.Select(emotion => new ModSettingsChoiceOption<string>(emotion,
+-                        ModSettingsText.Literal(emotion == "auto"
+-                            ? AiLoc.T("settings.voice.emotion.auto", "auto (model decides)")
+-                            : emotion))),
+-                    description: S("settings.voice.emotion.desc",
+-                        "Leave on auto unless a voice needs a fixed mood. Some values only exist on newer models."),
+-                    presentation: ModSettingsChoicePresentation.Dropdown)
+-                    .WithEntryVisibleWhen("voice_emotion", () => AiSettingsStore.Current.EnableVoice)
+-                .AddIntSlider("voice_volume", S("settings.voice.volume", "Voice volume"), VoiceVolumeDb,
+-                    TtsAudioBus.MinVolumeDb, TtsAudioBus.MaxVolumeDb, 2,
+-                    valueFormatter: value => value.ToString("+0;-0;0") + " dB",
+-                    description: S("settings.voice.volume.desc",
+-                        "The voice has its own audio channel, so the game's sound-effects volume no longer applies. Positive values make it louder (a built-in compressor + limiter keeps it clean); MiniMax output is quiet, so +6 dB is the default and +12 dB is loud."))
+-                    .WithEntryVisibleWhen("voice_volume", () => AiSettingsStore.Current.EnableVoice)
+-                .AddToggle("voice_chat_only", S("settings.voice.chat_only", "Only read replies to your chat"), VoiceChatOnly,
+-                    description: S("settings.voice.chat_only.desc",
+-                        "On: only lines written in answer to a player message. Off: combat chatter and unprompted lines are read as well."))
+-                    .WithEntryVisibleWhen("voice_chat_only", () => AiSettingsStore.Current.EnableVoice)
+-                .AddToggle("voice_danmaku",
+-                    S("settings.voice.danmaku", "Read the AI's own live-danmaku replies"), VoiceReadDanmaku,
+-                    description: S("settings.voice.danmaku.desc",
+-                        "Speaks the short lines the AI posts to your Bilibili live room. Viewer danmaku is never read aloud — a scrolling chat would talk over the game and drain the character budget."))
+-                    .WithEntryVisibleWhen("voice_danmaku",
+-                        () => AiSettingsStore.Current.EnableVoice && AiSettingsStore.Current.EnableBilibiliDanmaku)
+-                .AddIntSlider("voice_max_chars", S("settings.voice.max_chars", "Max characters per request"), VoiceMaxChars,
+-                    20, 300, 10, description: S("settings.voice.max_chars.desc",
+-                        "Longer replies are split into pieces. MiniMax bills per character."))
+-                    .WithEntryVisibleWhen("voice_max_chars", () => AiSettingsStore.Current.EnableVoice)
+-                .AddIntSlider("voice_rpm", S("settings.voice.rpm", "Requests per minute"), VoiceRequestsPerMinute,
+-                    1, 20, 1, description: S("settings.voice.rpm.desc",
+-                        "MiniMax allows 10 requests/min for free accounts and 20/min for paid ones; stay below that."))
+-                    .WithEntryVisibleWhen("voice_rpm", () => AiSettingsStore.Current.EnableVoice)
+-                .AddIntSlider("voice_budget_run", S("settings.voice.budget_run", "Characters per run (0 = unlimited)"),
+-                    VoiceBudgetCharsPerRun, 0, 200000, 1000,
+-                    description: S("settings.voice.budget_run.desc",
+-                        "Billed characters; one Chinese character counts as two. ~10k characters ≈ ¥2 with a turbo model."))
+-                    .WithEntryVisibleWhen("voice_budget_run", () => AiSettingsStore.Current.EnableVoice)
+-                .AddIntSlider("voice_budget_hour", S("settings.voice.budget_hour", "Characters per hour (0 = unlimited)"),
+-                    VoiceBudgetCharsPerHour, 0, 50000, 500,
+-                    description: S("settings.voice.budget_hour.desc", "A hard stop against runaway spending."))
+-                    .WithEntryVisibleWhen("voice_budget_hour", () => AiSettingsStore.Current.EnableVoice)
+-                .AddToggle("voice_host_only", S("settings.voice.host_only", "Only the host plays voice"), VoiceHostOnly,
+-                    description: S("settings.voice.host_only.desc",
+-                        "Every client synthesizes its own audio, so a multiplayer game is billed once per listening player. Turn this on to keep it to the host."))
+-                    .WithEntryVisibleWhen("voice_host_only", () => AiSettingsStore.Current.EnableVoice)
+-                .AddToggle("voice_interrupt", S("settings.voice.interrupt", "New lines interrupt the previous one"), VoiceInterrupt)
+-                    .WithEntryVisibleWhen("voice_interrupt", () => AiSettingsStore.Current.EnableVoice)
+-                .AddToggle("voice_cache", S("settings.voice.cache", "Cache synthesized audio"), VoiceCacheEnabled,
+-                    description: S("settings.voice.cache.desc", "A cached line replays instantly and costs nothing."))
+-                    .WithEntryVisibleWhen("voice_cache", () => AiSettingsStore.Current.EnableVoice)
+-                .AddIntSlider("voice_cache_files", S("settings.voice.cache_files", "Cache file limit"), VoiceCacheMaxFiles,
+-                    20, 2000, 20)
+-                    .WithEntryVisibleWhen("voice_cache_files",
+-                        () => AiSettingsStore.Current.EnableVoice && AiSettingsStore.Current.VoiceCacheEnabled)
+-                .AddIntSlider("voice_cache_mb", S("settings.voice.cache_mb", "Cache size limit (MB)"), VoiceCacheMaxMegabytes,
+-                    5, 500, 5)
+-                    .WithEntryVisibleWhen("voice_cache_mb",
+-                        () => AiSettingsStore.Current.EnableVoice && AiSettingsStore.Current.VoiceCacheEnabled)
+-                .AddButton("voice_clear_cache", S("settings.voice.clear_cache.label", "Voice cache"),
+-                    S("settings.voice.clear_cache.button", "Clear"), ClearVoiceCache,
+-                    ModSettingsButtonTone.Danger)
+-                    .WithEntryVisibleWhen("voice_clear_cache", () => AiSettingsStore.Current.EnableVoice)
+-                .AddButton("voice_clear_key", S("settings.voice.clear_key.label", "MiniMax API key"),
+-                    S("settings.voice.clear_key.button", "Clear key"), ClearMiniMaxApiKey,
+-                    ModSettingsButtonTone.Normal)
+-                    .WithEntryVisibleWhen("voice_clear_key", () => AiSettingsStore.Current.EnableVoice)
+-                .AddParagraph("voice_status", ModSettingsText.Dynamic(TtsService.Instance.DescribeStatus))
+-                    .WithEntryVisibleWhen("voice_status", () => AiSettingsStore.Current.EnableVoice);
+-    private static void ConfigureLive(ModSettingsSectionBuilder section) => section
+-                .AddToggle("live_enabled", S("settings.live.enabled", "Show live-room danmaku"), EnableBilibiliDanmaku,
+-                    description: S("settings.live.enabled.desc",
+-                        "Connects to the room and scrolls its danmaku across the game screen. Receiving danmaku needs no Bilibili login; sending (and AI replies) does."))
+-                .AddParagraph("live_status",
+-                    ModSettingsText.Dynamic(() => AiLoc.T("settings.live.status", "Connection: {Status}",
+-                        ("Status", LiveDanmakuService.CurrentStatus))))
+-                    .WithEntryVisibleWhen("live_status", () => AiSettingsStore.Current.EnableBilibiliDanmaku)
+-                .AddParagraph("live_login_status",
+-                    ModSettingsText.Dynamic(() => AiLoc.T("settings.live.login_status", "Bilibili account: {Status}",
+-                        ("Status", LiveDanmakuService.CurrentLogin))))
+-                    .WithEntryVisibleWhen("live_login_status", () => AiSettingsStore.Current.EnableBilibiliDanmaku)
+-                .AddString("live_room", S("settings.live.room", "Live room id or URL"), BilibiliRoomId,
+-                    placeholder: ModSettingsText.Literal("21452505"),
+-                    description: S("settings.live.room.desc", "The number after live.bilibili.com/, or paste the whole room URL."))
+-                    .WithEntryVisibleWhen("live_room", () => AiSettingsStore.Current.EnableBilibiliDanmaku)
+-                .AddButton("live_reconnect", S("settings.live.reconnect.label", "Connection"),
+-                    S("settings.live.reconnect.button", "Reconnect"), ReconnectLiveDanmaku,
+-                    ModSettingsButtonTone.Normal,
+-                    S("settings.live.reconnect.desc",
+-                        "Reconnects now. Room id and cookie changes are also picked up automatically within a second."))
+-                    .WithEntryVisibleWhen("live_reconnect", () => AiSettingsStore.Current.EnableBilibiliDanmaku)
+-                .AddIntSlider("live_max_chars", S("settings.live.max_chars", "Max characters per danmaku"),
+-                    DanmakuMaxChars, 5, 200, 5,
+-                    description: S("settings.live.max_chars.desc", "Longer lines are trimmed with an ellipsis before they are drawn."))
+-                    .WithEntryVisibleWhen("live_max_chars", () => AiSettingsStore.Current.EnableBilibiliDanmaku)
+-                .AddEnumChoice("live_direction", S("settings.live.direction", "Scroll direction"),
+-                    DanmakuMoveDirection,
+-                    value => value == DanmakuDirection.LeftToRight
+-                        ? S("settings.live.direction.ltr", "Left to right")
+-                        : S("settings.live.direction.rtl", "Right to left"),
+-                    description: S("settings.live.direction.desc",
+-                        "Defaults to the classic video-danmaku direction (right to left); switch it here if you prefer left to right."),
+-                    presentation: ModSettingsChoicePresentation.Dropdown)
+-                    .WithEntryVisibleWhen("live_direction", () => AiSettingsStore.Current.EnableBilibiliDanmaku)
+-                .AddIntSlider("live_speed", S("settings.live.speed", "Scroll speed (px/s at 1080p)"),
+-                    DanmakuSpeed, 40, 800, 10,
+-                    description: S("settings.live.speed.desc", "Scales with the viewport height."))
+-                    .WithEntryVisibleWhen("live_speed", () => AiSettingsStore.Current.EnableBilibiliDanmaku)
+-                .AddIntSlider("live_font", S("settings.live.font", "Font size"), DanmakuFontSize, 10, 48, 1)
+-                    .WithEntryVisibleWhen("live_font", () => AiSettingsStore.Current.EnableBilibiliDanmaku)
+-                .AddIntSlider("live_opacity", S("settings.live.opacity", "Text opacity (%)"), DanmakuOpacity, 20, 100, 5)
+-                    .WithEntryVisibleWhen("live_opacity", () => AiSettingsStore.Current.EnableBilibiliDanmaku)
+-                .AddIntSlider("live_area", S("settings.live.area", "Vertical area used (%)"), DanmakuAreaPercent, 10, 100, 5,
+-                    description: S("settings.live.area.desc", "Percentage of the screen height the danmaku lanes may occupy, starting near the top."))
+-                    .WithEntryVisibleWhen("live_area", () => AiSettingsStore.Current.EnableBilibiliDanmaku)
+-                .AddToggle("live_avatar", S("settings.live.avatar", "Show sender avatars"), DanmakuShowAvatar)
+-                    .WithEntryVisibleWhen("live_avatar", () => AiSettingsStore.Current.EnableBilibiliDanmaku)
+-                .AddToggle("live_host_only", S("settings.live.host_only", "Only on the host's screen"), DanmakuHostOnly,
+-                    description: S("settings.live.host_only.desc",
+-                        "When off, every multiplayer client fetches and shows the same room independently."))
+-                    .WithEntryVisibleWhen("live_host_only", () => AiSettingsStore.Current.EnableBilibiliDanmaku)
+-                .AddString("live_sessdata", S("settings.live.sessdata", "Bilibili SESSDATA cookie"), BilibiliSessData,
+-                    placeholder: CookiePlaceholder(s => s.BilibiliSessData),
+-                    description: S("settings.live.sessdata.desc",
+-                        "Optional. Needed only to send danmaku and let the AI chat with viewers. The saved value is never shown."))
+-                    .WithEntryVisibleWhen("live_sessdata", () => AiSettingsStore.Current.EnableBilibiliDanmaku)
+-                .AddString("live_bili_jct", S("settings.live.bili_jct", "Bilibili bili_jct cookie"), BilibiliBiliJct,
+-                    placeholder: CookiePlaceholder(s => s.BilibiliBiliJct),
+-                    description: S("settings.live.bili_jct.desc",
+-                        "Optional. The CSRF token from the same browser session; required together with SESSDATA."))
+-                    .WithEntryVisibleWhen("live_bili_jct", () => AiSettingsStore.Current.EnableBilibiliDanmaku)
+-                .AddButton("live_verify_login", S("settings.live.verify.label", "Verify Bilibili login"),
+-                    S("settings.live.verify.button", "Verify"), VerifyLiveLogin,
+-                    ModSettingsButtonTone.Accent,
+-                    S("settings.live.verify.desc", "Checks the pasted cookies against Bilibili and shows the account name."))
+-                    .WithEntryVisibleWhen("live_verify_login", () => AiSettingsStore.Current.EnableBilibiliDanmaku)
+-                .AddButton("live_clear_login", S("settings.live.clear_login.label", "Clear Bilibili login"),
+-                    S("settings.live.clear_login.button", "Clear"), ClearBilibiliLogin,
+-                    ModSettingsButtonTone.Danger,
+-                    S("settings.live.clear_login.desc", "Removes SESSDATA and bili_jct from this PC."))
+-                    .WithEntryVisibleWhen("live_clear_login", () => AiSettingsStore.Current.EnableBilibiliDanmaku)
+-                .AddToggle("live_ai_chat", S("settings.live.ai_chat", "Let the AI reply to live danmaku"),
+-                    EnableDanmakuAiChat,
+-                    description: S("settings.live.ai_chat.desc",
+-                        "Requires a logged-in Bilibili account. The AI reads recent viewer danmaku and sends one short reply, respecting the cooldown below."))
+-                    .WithEntryVisibleWhen("live_ai_chat", () => AiSettingsStore.Current.EnableBilibiliDanmaku)
+-                .AddIntSlider("live_ai_cooldown", S("settings.live.ai_cooldown", "AI reply cooldown (ms)"),
+-                    DanmakuAiChatCooldownMs, 5000, 300000, 1000)
+-                    .WithEntryVisibleWhen("live_ai_cooldown",
+-                        () => AiSettingsStore.Current.EnableBilibiliDanmaku && AiSettingsStore.Current.EnableDanmakuAiChat)
+-                .AddIntSlider("live_ai_batch", S("settings.live.ai_batch", "Danmaku per AI reply"),
+-                    DanmakuAiChatBatchSize, 1, 20, 1)
+-                    .WithEntryVisibleWhen("live_ai_batch",
+-                        () => AiSettingsStore.Current.EnableBilibiliDanmaku && AiSettingsStore.Current.EnableDanmakuAiChat);
+     private static void ConfigureSolo(ModSettingsSectionBuilder section) => section
+                 .AddToggle("solo_mode", S("settings.solo.enabled", "AI climbs alone (singleplayer)"), EnableSoloClimb,
+-                    description: S("settings.solo.enabled.desc", "When enabled, the AI takes over singleplayer runs; interrupt or pause it from the chat box at any time."))
++                    description: ModSettingsText.Literal("单人模式由 AI 接管，可在只读面板上暂停或继续。"))
+                 .AddDynamicChoice("solo_character", S("settings.solo.character", "AI character"), SoloCharacter,
+@@ -770,12 +485,2 @@ public static class AiSettingsPage
+                         "Seconds the AI waits for dsh before using its own backend. When no dsh request arrived for that long, decisions skip the bridge entirely, so a connected-but-idle agent can no longer freeze the AI. 0 keeps waiting forever."))
+-                .AddToggle("agent_chat", S("settings.agent.chat", "Let dsh answer the in-game chat"), AgentChatToDsh,
+-                    description: S("settings.agent.chat.desc",
+-                        "While the dsh plugin is polling for chat, player messages in the chat panel are answered by that conversation instead of the configured LLM backend. An older plugin, or a dsh with no conversation bound, keeps the built-in backend."))
+-                .AddIntSlider("agent_chat_timeout", S("settings.agent.chat_timeout", "Chat reply timeout (s)"), AgentChatReplyTimeout,
+-                    15, 600, 5,
+-                    description: S("settings.agent.chat_timeout.desc",
+-                        "How long one chat line waits for dsh before the fallback below applies. Chat becomes dsh's job only while it actually polls, and a dsh that is mid-turn can take a while."))
+-                .AddToggle("agent_chat_fallback", S("settings.agent.chat_fallback", "Answer with the built-in model on timeout"), AgentChatFallback,
+-                    description: S("settings.agent.chat_fallback.desc",
+-                        "When dsh does not answer in time (or disconnects), let the configured backend reply so the chat panel never dead-ends. Late dsh replies to that line are refused to keep one voice."))
+                 .AddParagraph("agent_status", ModSettingsText.Dynamic(DescribeAgentBridgeStatus))
+@@ -833,8 +538,5 @@ public static class AiSettingsPage
+                 {
+-                    var chat = AgentChatRelay.ShouldRelay
+-                        ? AiLoc.T("settings.agent.status.chat.dsh", " Chat is answered by dsh.")
+-                        : AiLoc.T("settings.agent.status.chat.backend", " Chat uses the built-in backend.");
+                     return AiLoc.T("settings.agent.status.connected",
+                         "Running on 127.0.0.1:{Port} — {Count} dsh client(s) connected.",
+-                        ("Port", port), ("Count", clients.ToString())) + chat;
++                        ("Port", port), ("Count", clients.ToString()));
+                 }
+@@ -960,2 +662,3 @@ public static class AiSettingsPage
+             "OpenAI" => settings.OpenAiModel,
++            "Gemini" => settings.GeminiModel,
+             "Ollama" => settings.OllamaModel,
+@@ -1009,37 +712,2 @@ public static class AiSettingsPage
+ 
+-    private static void ReconnectLiveDanmaku(IModSettingsUiActionHost host)
+-    {
+-        LiveDanmakuService.RequestReconnect();
+-        RitsuToastService.ShowInfo(AiLoc.T("toast.live_reconnecting", "Reconnecting to the live room…"));
+-        RequestRefresh(host);
+-    }
+-
+-    private static void VerifyLiveLogin(IModSettingsUiActionHost host)
+-    {
+-        RitsuToastService.ShowInfo(AiLoc.T("toast.live_verifying", "Checking Bilibili login…"));
+-        _ = Task.Run(async () =>
+-        {
+-            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+-            var (success, message) = await LiveDanmakuService.VerifyLoginAsync(cts.Token);
+-            MainThread.Post(() =>
+-            {
+-                if (success)
+-                    RitsuToastService.ShowInfo(message);
+-                else
+-                    RitsuToastService.ShowError(message);
+-                RequestRefresh(host);
+-            });
+-        });
+-    }
+-
+-    private static void ClearBilibiliLogin(IModSettingsUiActionHost host)
+-    {
+-        AiSettingsStore.Current.BilibiliSessData = "";
+-        AiSettingsStore.Current.BilibiliBiliJct = "";
+-        AiSettingsStore.Save();
+-        LiveDanmakuService.RequestReconnect();
+-        RequestRefresh(host);
+-        RitsuToastService.ShowInfo(AiLoc.T("toast.live_login_cleared", "Bilibili login removed."));
+-    }
+-
+     private static void RequestRefresh(IModSettingsUiActionHost host)
+@@ -1050,8 +718,2 @@ public static class AiSettingsPage
+ 
+-    /// <summary>Placeholder for a write-only cookie field, mirroring the API-key hint.</summary>
+-    private static ModSettingsText CookiePlaceholder(Func<AiSettings, string> read) =>
+-        ModSettingsText.Dynamic(() => string.IsNullOrEmpty(read(AiSettingsStore.Current))
+-            ? AiLoc.T("settings.live.cookie.empty", "Not set")
+-            : AiLoc.T("settings.live.cookie.saved", "Saved — type a new value to replace it"));
+-
+     /// <summary>
+@@ -1068,2 +730,5 @@ public static class AiSettingsPage
+ 
++    private static void ClearGeminiApiKey(IModSettingsUiActionHost host) =>
++        ClearApiKey(host, GeminiApiKey, s => s.GeminiApiKey = "");
++
+     private static void ClearOpenAiApiKey(IModSettingsUiActionHost host) =>
+@@ -1089,96 +754,2 @@ public static class AiSettingsPage
+ 
+-    // ---- Voice (MiniMax TTS) ------------------------------------------------
+-
+-    /// <summary>Dropdown options for the fetched voice list; always contains the current id.</summary>
+-    private static IReadOnlyList<ModSettingsChoiceOption<string>> BuildVoiceOptions()
+-    {
+-        var current = AiSettingsStore.Current.VoiceId;
+-        var voices = TtsVoiceCatalog.All;
+-        var options = new List<ModSettingsChoiceOption<string>>();
+-
+-        if (voices.Count == 0)
+-        {
+-            var fallback = string.IsNullOrWhiteSpace(current) ? MiniMaxTtsClient.DefaultVoiceId : current;
+-            options.Add(new ModSettingsChoiceOption<string>(fallback,
+-                ModSettingsText.Dynamic(() => AiLoc.T("settings.voice.pick.empty",
+-                    "No voices fetched yet — click “Fetch voices”"))));
+-            return options;
+-        }
+-
+-        var known = new HashSet<string>(StringComparer.Ordinal);
+-        if (!string.IsNullOrWhiteSpace(current) && known.Add(current))
+-            options.Add(new ModSettingsChoiceOption<string>(current, ModSettingsText.Literal(current)));
+-
+-        foreach (var voice in voices)
+-        {
+-            if (!known.Add(voice.VoiceId))
+-                continue;
+-
+-            options.Add(new ModSettingsChoiceOption<string>(voice.VoiceId,
+-                ModSettingsText.Literal($"{voice.VoiceName} · {voice.VoiceId}")));
+-        }
+-
+-        return options;
+-    }
+-
+-    private static void TestVoice(IModSettingsUiActionHost host)
+-    {
+-        RitsuToastService.ShowInfo(AiLoc.T("toast.voice_testing", "正在合成试听语音…"));
+-        _ = Task.Run(async () =>
+-        {
+-            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(40));
+-            var (ok, message) = await TtsService.Instance.PreviewAsync(cts.Token);
+-            MainThread.Post(() =>
+-            {
+-                if (ok)
+-                    RitsuToastService.ShowInfo(message);
+-                else
+-                    RitsuToastService.ShowError(message);
+-                RequestRefresh(host);
+-            });
+-        });
+-    }
+-
+-    private static void FetchVoices(IModSettingsUiActionHost host)
+-    {
+-        RitsuToastService.ShowInfo(AiLoc.T("toast.voice_fetching", "正在向 MiniMax 查询可用音色…"));
+-        _ = Task.Run(async () =>
+-        {
+-            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+-            var (ok, message) = await TtsService.Instance.FetchVoicesAsync(cts.Token);
+-            MainThread.Post(() =>
+-            {
+-                if (ok)
+-                    RitsuToastService.ShowInfo(message);
+-                else
+-                    RitsuToastService.ShowError(message);
+-                RequestRefresh(host);
+-            });
+-        });
+-    }
+-
+-    private static void ClearVoiceCache(IModSettingsUiActionHost host)
+-    {
+-        _ = Task.Run(() =>
+-        {
+-            try
+-            {
+-                TtsAudioCache.Clear();
+-                MainThread.Post(() =>
+-                {
+-                    RequestRefresh(host);
+-                    RitsuToastService.ShowInfo(AiLoc.T("toast.voice_cache_cleared", "语音缓存已清空。"));
+-                });
+-            }
+-            catch (Exception ex)
+-            {
+-                MainThread.Post(() => RitsuToastService.ShowError(AiLoc.T("toast.voice_cache_clear_failed",
+-                    "清空语音缓存失败：{Error}", ("Error", ex.Message))));
+-            }
+-        });
+-    }
+-
+-    private static void ClearMiniMaxApiKey(IModSettingsUiActionHost host) =>
+-        ClearApiKey(host, MiniMaxApiKey, s => s.MiniMaxApiKey = "");
+-
+     private static void CreatePersonality(IModSettingsUiActionHost host)
+diff --git a/AiTeammateCode/Settings/AiSettingsStore.cs b/AiTeammateCode/Settings/AiSettingsStore.cs
+index 2ed773a..2284814 100644
+--- a/AiTeammateCode/Settings/AiSettingsStore.cs
++++ b/AiTeammateCode/Settings/AiSettingsStore.cs
+@@ -83,12 +83,2 @@ public static class AiSettingsStore
+ 
+-            var changes = new List<string>();
+-
+-            // v1 → v2: the voice left the game's SFX bus (which the game attenuates by slider²,
+-            // ≈ -18 dB at common settings) for its own bus, so the old 0 dB default was inaudible.
+-            if (settings.VoiceVolumeDb == 0)
+-            {
+-                settings.VoiceVolumeDb = new AiSettings().VoiceVolumeDb;
+-                changes.Add($"VoiceVolumeDb 0 → {settings.VoiceVolumeDb}");
+-            }
+-
+             settings.SettingsSchemaVersion = AiSettings.CurrentSchemaVersion;
+@@ -96,6 +86,2 @@ public static class AiSettingsStore
+             Volatile.Write(ref _migrated, 1);
+-
+-            if (changes.Count > 0)
+-                MainFile.Logger.Info(
+-                    $"[SETTINGS] 设置已迁移到 v{AiSettings.CurrentSchemaVersion}: {string.Join(", ", changes)}");
+         }

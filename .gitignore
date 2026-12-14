@@ -1,0 +1,8 @@
+/work*/
+/*.zip
+*.dll
+*.log
+*.tmp
+.env*
+settings.json
+*.bak
